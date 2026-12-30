@@ -4,14 +4,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "\"python3\" \"<PATH_TO_ANTIGRAVITY_DISCORD_RPC>/main.py\" --hook --event SessionStart",
+        "command": "\"antigravity-rpc\" hook --event SessionStart",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "\"python3\" \"<PATH_TO_ANTIGRAVITY_DISCORD_RPC>/main.py\" --hook --event PreInvocation",
+        "command": "\"antigravity-rpc\" hook --event PreInvocation",
         "timeout": 5
       }
     ],
@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"python3\" \"<PATH_TO_ANTIGRAVITY_DISCORD_RPC>/main.py\" --hook --event PreToolUse",
+            "command": "\"antigravity-rpc\" hook --event PreToolUse",
             "timeout": 5
           }
         ]
@@ -30,7 +30,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "\"python3\" \"<PATH_TO_ANTIGRAVITY_DISCORD_RPC>/main.py\" --hook --event Stop",
+        "command": "\"antigravity-rpc\" hook --event Stop",
         "timeout": 5
       }
     ]

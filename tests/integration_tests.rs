@@ -1,0 +1,319 @@
+use antigravity_rpc::config::{Config, Language, PrivacyLevel};
+use antigravity_rpc::hook::{is_ignored_tool, parse_hook_payload};
+use antigravity_rpc::installer::{install_hooks, is_hooks_installed, uninstall_hooks};
+use antigravity_rpc::ipc_channel::{
+    send_control_tcp, send_hook_event_tcp, IpcRequest, IpcResponse, LocalIpcServer,
+};
+use antigravity_rpc::privacy::{
+    is_ignored_path, render_status, sanitize_command, sanitize_filename, truncate_chars,
+    ActivityKind, HookEvent,
+};
+use antigravity_rpc::process_monitor::matches_antigravity_process;
+use serde_json::json;
+use std::time::Duration;
+
+#[test]
+fn test_utf8_safe_truncation() {
+    let ru = "Запускает длинную команду на русском языке для проверки";
+    let t = truncate_chars(ru, 20);
+    assert!(t.chars().count() <= 20);
+    assert!(t.ends_with("..."));
+    assert_eq!(truncate_chars("коротко", 20), "коротко");
+}
+
+#[test]
+fn test_sanitize_filename() {
+    assert_eq!(
+        sanitize_filename("/home/vlad/secret_project/src/app.rs").as_deref(),
+        Some("app.rs")
+    );
+    assert_eq!(
+        sanitize_filename(r"C:\Users\Admin\Project\index.ts").as_deref(),
+        Some("index.ts")
+    );
+    assert_eq!(sanitize_filename(""), None);
+}
+
+#[test]
+fn test_sanitize_command_redacts_secrets() {
+    // Normal command
+    assert_eq!(
+        sanitize_command("cargo test", "").as_deref(),
+        Some("cargo test")
+    );
+
+    // Key=Value token
+    let cmd1 = "curl -H 'Authorization: token=ghp_secret12345' https://api.github.com";
+    let out1 = sanitize_command(cmd1, "").unwrap();
+    assert!(!out1.contains("ghp_secret12345"));
+    assert!(out1.contains("[redacted]"));
+
+    // Space-separated Bearer & --password
+    let cmd2 = "curl -H Bearer supersecret123 --password mypass https://example.com";
+    let out2 = sanitize_command(cmd2, "").unwrap();
+    assert!(!out2.contains("supersecret123"));
+    assert!(!out2.contains("mypass"));
+
+    // URL with embedded credentials
+    let cmd3 = "psql postgres://admin:topsecret@db.internal:5432/prod";
+    let out3 = sanitize_command(cmd3, "").unwrap();
+    assert!(!out3.contains("topsecret"));
+    assert!(out3.contains("[redacted-url]"));
+
+    // SSH user@host
+    let cmd4 = "ssh root@192.168.1.50 uptime";
+    let out4 = sanitize_command(cmd4, "").unwrap();
+    assert!(!out4.contains("192.168.1.50"));
+    assert!(out4.contains("[host]"));
+}
+
+#[test]
+fn test_ignore_paths_matching() {
+    let patterns = vec![
+        ".env".to_string(),
+        ".env.*".to_string(),
+        "*secret*".to_string(),
+        "/home/vlad/private/*".to_string(),
+    ];
+    assert!(is_ignored_path("/app/.env", &patterns));
+    assert!(is_ignored_path("/app/.env.production", &patterns));
+    assert!(is_ignored_path("/app/my_SECRET_keys.json", &patterns));
+    assert!(is_ignored_path("/home/vlad/private/notes.md", &patterns));
+    assert!(!is_ignored_path("/home/vlad/public/main.rs", &patterns));
+}
+
+#[test]
+fn test_privacy_balanced_hides_filenames_and_topics() {
+    let mut cfg = Config::default();
+    cfg.privacy.level = PrivacyLevel::Balanced;
+    cfg.behavior.language = Language::Ru;
+
+    let edit_raw = json!({
+        "modelName": "Gemini Pro",
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "/home/vlad/secret-repo/tg-bot.sh" }
+        }
+    });
+    let ev = parse_hook_payload("PreToolUse", &edit_raw, &cfg).unwrap();
+    assert_eq!(ev.kind, ActivityKind::Editing);
+    assert!(ev.filename.is_none(), "Balanced mode must strip filename");
+
+    let rendered = render_status(&ev, &cfg);
+    assert_eq!(rendered.state, "Редактирует код");
+    assert!(!rendered
+        .details
+        .as_deref()
+        .unwrap_or("")
+        .contains("tg-bot.sh"));
+
+    let cmd_raw = json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": "deploy.sh --prod",
+                "toolSummary": "Deploy secret production database"
+            }
+        }
+    });
+    let ev_cmd = parse_hook_payload("PreToolUse", &cmd_raw, &cfg).unwrap();
+    assert_eq!(ev_cmd.kind, ActivityKind::Terminal);
+    assert!(
+        ev_cmd.command_summary.is_none(),
+        "Balanced mode must hide command summary/topic"
+    );
+    let rendered_cmd = render_status(&ev_cmd, &cfg);
+    assert_eq!(rendered_cmd.state, "Запускает команду");
+    assert!(!rendered_cmd
+        .details
+        .as_deref()
+        .unwrap_or("")
+        .contains("Deploy secret"));
+}
+
+#[test]
+fn test_privacy_strict_collapses_all_activity_to_stealth() {
+    let mut cfg = Config::default();
+    cfg.privacy.level = PrivacyLevel::Strict;
+    cfg.behavior.language = Language::Ru;
+
+    let edit_raw = json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "/home/vlad/project/main.rs" }
+        }
+    });
+    let ev = parse_hook_payload("PreToolUse", &edit_raw, &cfg).unwrap();
+    assert_eq!(ev.kind, ActivityKind::Stealth);
+    let rendered = render_status(&ev, &cfg);
+    assert_eq!(rendered.state, "Работает в Antigravity");
+    assert_eq!(rendered.details.as_deref(), Some("Приватная сессия"));
+
+    // Stop should still produce Idle
+    let stop_ev = parse_hook_payload("Stop", &json!({}), &cfg).unwrap();
+    assert_eq!(stop_ev.kind, ActivityKind::Idle);
+}
+
+#[test]
+fn test_privacy_detailed_shows_safe_file_but_redacts_ignored_file() {
+    let mut cfg = Config::default();
+    cfg.privacy.level = PrivacyLevel::Detailed;
+    cfg.behavior.language = Language::En;
+
+    let normal_raw = json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "/home/vlad/project/src/server.rs" }
+        }
+    });
+    let ev = parse_hook_payload("PreToolUse", &normal_raw, &cfg).unwrap();
+    let rendered = render_status(&ev, &cfg);
+    assert_eq!(rendered.state, "Editing code");
+    assert_eq!(rendered.details.as_deref(), Some("File: server.rs"));
+
+    // Sensitive file (.env) must still be redacted even in Detailed mode!
+    let secret_raw = json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "/home/vlad/project/.env.local" }
+        }
+    });
+    let secret_ev = parse_hook_payload("PreToolUse", &secret_raw, &cfg).unwrap();
+    assert!(secret_ev.sensitive_context);
+    assert!(secret_ev.filename.is_none());
+    let rendered_secret = render_status(&secret_ev, &cfg);
+    assert!(!rendered_secret
+        .details
+        .as_deref()
+        .unwrap_or("")
+        .contains(".env"));
+}
+
+#[test]
+fn test_ignored_internal_tools() {
+    let cfg = Config::default();
+    assert!(is_ignored_tool("update_focus"));
+    assert!(is_ignored_tool("update_steps"));
+
+    let raw = json!({
+        "toolCall": {
+            "name": "update_focus",
+            "args": { "focus": "Inspecting auth token" }
+        }
+    });
+    assert!(parse_hook_payload("PreToolUse", &raw, &cfg).is_none());
+}
+
+#[test]
+fn test_process_monitor_matching_precision() {
+    // True positives
+    assert!(matches_antigravity_process(
+        "antigravity-app",
+        "/opt/Antigravity/antigravity-app",
+        ""
+    ));
+    assert!(matches_antigravity_process(
+        "Antigravity.exe",
+        "Antigravity.exe",
+        ""
+    ));
+    assert!(matches_antigravity_process(
+        "language_server",
+        "/home/vlad/.gemini/antigravity/bin/language_server_linux_x64",
+        ""
+    ));
+
+    // True negatives (must NOT false-trigger)
+    assert!(!matches_antigravity_process(
+        "antigravity-rpc",
+        "/home/vlad/.local/bin/antigravity-rpc",
+        "antigravity-rpc daemon"
+    ));
+    assert!(!matches_antigravity_process(
+        "rust-analyzer",
+        "/usr/bin/rust-analyzer",
+        "rust-analyzer language_server"
+    ));
+    assert!(!matches_antigravity_process(
+        "firefox",
+        "/usr/lib/firefox/firefox",
+        "firefox https://github.com/zeroo011/antigravity-discord-rpc"
+    ));
+}
+
+#[test]
+fn test_config_roundtrip_and_hooks_install_preserves_existing() {
+    let tmp = std::env::temp_dir().join(format!("ag_rpc_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    // Config save/load
+    let cfg_file = tmp.join("config.toml");
+    let mut cfg = Config::default();
+    cfg.privacy.level = PrivacyLevel::Strict;
+    cfg.discord.client_id = "123456789012345678".to_string();
+    cfg.behavior.language = Language::En;
+    cfg.save_to_path(&cfg_file).unwrap();
+
+    let loaded = Config::load_from_path(&cfg_file).unwrap();
+    assert_eq!(loaded, cfg);
+
+    // Hooks install/uninstall preserves other user hooks
+    let hooks_file = tmp.join("hooks.json");
+    std::fs::write(&hooks_file, r#"{"other-plugin": {"enabled": true}}"#).unwrap();
+
+    install_hooks(&hooks_file, "/usr/local/bin/antigravity-rpc").unwrap();
+    assert!(is_hooks_installed(&hooks_file));
+
+    let content: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_file).unwrap()).unwrap();
+    assert!(content.get("other-plugin").is_some());
+    assert!(content.get("antigravity-discord-rpc").is_some());
+
+    assert!(uninstall_hooks(&hooks_file).unwrap());
+    assert!(!is_hooks_installed(&hooks_file));
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_file).unwrap()).unwrap();
+    assert!(after.get("other-plugin").is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_local_ipc_tcp_roundtrip() {
+    // Use an ephemeral high port and TCP-only so tests never touch a live daemon's Unix socket
+    let port: u16 = 49184;
+    let (_server, rx) = LocalIpcServer::start_tcp_only(port).unwrap();
+
+    let ev = HookEvent {
+        kind: ActivityKind::Thinking,
+        filename: None,
+        command_summary: None,
+        tool_name: None,
+        subagent_role: None,
+        model: None,
+        sensitive_context: false,
+    };
+
+    assert!(send_hook_event_tcp(ev.clone(), port));
+    let incoming = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    match incoming.request {
+        IpcRequest::HookEvent { event } => assert_eq!(event, ev),
+        other => panic!("Expected HookEvent, got {:?}", other),
+    }
+
+    // Test request-response control call
+    let handle = std::thread::spawn(move || send_control_tcp(&IpcRequest::ReloadConfig, port));
+    let ctrl_in = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(ctrl_in.request, IpcRequest::ReloadConfig));
+    ctrl_in
+        .reply_tx
+        .unwrap()
+        .send(IpcResponse::Ok {
+            message: Some("reloaded".to_string()),
+        })
+        .unwrap();
+
+    let resp = handle.join().unwrap().unwrap();
+    assert!(matches!(resp, IpcResponse::Ok { .. }));
+}

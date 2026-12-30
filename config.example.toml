@@ -1,0 +1,70 @@
+# Antigravity Discord RPC configuration example
+# Copy to ~/.config/antigravity-rpc/config.toml (Linux/macOS)
+# or %APPDATA%\antigravity-rpc\config.toml (Windows),
+# or generate automatically via `antigravity-rpc config init`.
+
+[discord]
+# Default fallback Client ID. Replace with your own Discord Developer Portal App ID
+# (see `antigravity-rpc app-setup`) to display "Antigravity" & custom icons.
+client_id = "383226320970055681"
+large_image = "antigravity_logo"
+large_text = "Google Antigravity"
+
+[discord.small_icons]
+thinking = "thinking"
+coding = "coding"
+terminal = "terminal"
+research = "thinking"
+browser = "coding"
+idle = "idle"
+
+# Optional RPC buttons (at most 2):
+# [[discord.buttons]]
+# label = "Antigravity RPC"
+# url = "https://github.com/zeroo011/antigravity-discord-rpc"
+
+[privacy]
+# Levels:
+#   "strict"   - neutral status only, hides all activity/topics/files
+#   "balanced" - shows activity category (Editing, Terminal, etc.), hides filenames/topics/commands (default)
+#   "detailed" - shows sanitized filenames & commands (still redacts secrets & ignore_paths)
+level = "balanced"
+
+# Optional granular overrides (omit to inherit from `level`):
+# show_filename = false
+# show_command_summary = false
+# show_tool_name = false
+# show_subagent_role = false
+# show_model = false
+
+# Files or paths matching these globs are ALWAYS redacted even in "detailed" mode:
+ignore_paths = [
+    ".env",
+    ".env.*",
+    "*secret*",
+    "*credential*",
+    "*password*",
+    "*.pem",
+    "*.key",
+    "*id_rsa*",
+    "*id_ed25519*",
+]
+
+# Optional custom strings for "strict" mode:
+# stealth_state = "Работает в Antigravity"
+# stealth_details = "Приватная сессия"
+
+[behavior]
+language = "ru"              # "ru" or "en"
+idle_timeout_secs = 120      # Switch to Idle after N seconds without events
+debounce_ms = 2000           # Minimum interval between Discord updates
+timer_mode = "session"       # "session" | "task" | "off"
+clear_on_antigravity_exit = true
+ipc_port = 39184
+
+# Optional custom text overrides:
+# [texts]
+# thinking_state = "Вайбкодит"
+# thinking_details = "Работает с AI-агентом"
+# idle_state = "В режиме ожидания"
+# idle_details = "Готов к новым задачам"

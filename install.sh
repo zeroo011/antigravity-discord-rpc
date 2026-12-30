@@ -1,37 +1,111 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-echo "=== Antigravity Discord RPC Setup (Linux / macOS) ==="
+REPO="zeroo011/antigravity-discord-rpc"
+BIN_NAME="antigravity-rpc"
+INSTALL_DIR="${ANTIGRAVITY_RPC_INSTALL_DIR:-$HOME/.local/bin}"
 
-# Check Python 3
-if ! command -v python3 &> /dev/null; then
-    echo "Error: python3 is not installed or not in PATH."
-    exit 1
+echo "=== Antigravity Discord RPC Installer ==="
+
+detect_target() {
+    local os arch
+    os="$(uname -s)"
+    arch="$(uname -m)"
+
+    case "$os" in
+        Linux)  os="linux" ;;
+        Darwin) os="macos" ;;
+        *)
+            echo "Error: Unsupported OS '$os'." >&2
+            exit 1
+            ;;
+    esac
+
+    case "$arch" in
+        x86_64|amd64)  arch="x86_64" ;;
+        aarch64|arm64) arch="aarch64" ;;
+        *)
+            echo "Error: Unsupported architecture '$arch'." >&2
+            exit 1
+            ;;
+    esac
+
+    if [ "$os" = "macos" ] && [ "$arch" = "aarch64" ]; then
+        arch="arm64"
+    fi
+
+    echo "${os}-${arch}"
+}
+
+mkdir -p "$INSTALL_DIR"
+TARGET="$(detect_target)"
+ASSET="${BIN_NAME}-${TARGET}.tar.gz"
+DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-PYTHON_BIN=$(command -v python3)
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+installed=false
 
-echo "Python: $PYTHON_BIN"
-echo "Project directory: $SCRIPT_DIR"
+# 1. If running inside a local source checkout with Cargo, prefer building local code when --source is passed
+if [ "${1:-}" = "--from-source" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
+    shift
+    echo "Building from local source ($SCRIPT_DIR)..."
+    (cd "$SCRIPT_DIR" && cargo build --release)
+    cp "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+    chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+    installed=true
+fi
 
-# Generate and install hooks
-echo ""
-echo "Configuring Antigravity hooks..."
-"$PYTHON_BIN" "$SCRIPT_DIR/setup_hooks.py" --global
+# 2. Try downloading prebuilt binary from GitHub Releases
+if [ "$installed" = false ] && command -v curl >/dev/null 2>&1; then
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    echo "Downloading ${ASSET} from GitHub Releases..."
+    if curl -fsSL "$DOWNLOAD_URL" -o "${TMP_DIR}/${ASSET}" 2>/dev/null; then
+        tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
+        if [ -f "${TMP_DIR}/${BIN_NAME}" ]; then
+            install -m 755 "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+            installed=true
+            echo "Installed prebuilt binary to ${INSTALL_DIR}/${BIN_NAME}"
+        fi
+    else
+        echo "Prebuilt release asset not available yet for ${TARGET}; falling back to local source build..."
+    fi
+fi
 
-# Test Discord connection
-echo ""
-echo "Checking Discord connection..."
-"$PYTHON_BIN" "$SCRIPT_DIR/main.py" --test || echo "Note: Discord is not currently active, but the daemon will connect automatically when Discord launches."
+# 3. Fallback: build from source with Cargo
+if [ "$installed" = false ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Error: Could not download prebuilt binary and 'cargo' is not installed." >&2
+        echo "Install Rust (https://rustup.rs) or download a release binary from:" >&2
+        echo "  https://github.com/${REPO}/releases" >&2
+        exit 1
+    fi
+
+    if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
+        echo "Building from local checkout with Cargo..."
+        (cd "$SCRIPT_DIR" && cargo build --release)
+        install -m 755 "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+    else
+        echo "Installing from GitHub repository via cargo..."
+        cargo install --git "https://github.com/${REPO}.git" --locked --force --root "${HOME}/.local"
+    fi
+    installed=true
+fi
+
+# Ensure PATH hint
+case ":$PATH:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *)
+        echo ""
+        echo "Note: ${INSTALL_DIR} is not in your PATH. Add this to your shell profile:"
+        echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+        ;;
+esac
 
 echo ""
-echo "Setup complete!"
-echo "To run the daemon in the background:"
-echo "  nohup $PYTHON_BIN $SCRIPT_DIR/main.py >/dev/null 2>&1 &"
-echo ""
-echo "Or using systemd user service (Linux):"
-echo "  mkdir -p ~/.config/systemd/user/"
-echo "  sed \"s|%PROJECT_DIR%|$SCRIPT_DIR|g; s|%PYTHON_BIN%|$PYTHON_BIN|g\" $SCRIPT_DIR/antigravity-rpc.service > ~/.config/systemd/user/antigravity-rpc.service"
-echo "  systemctl --user daemon-reload"
-echo "  systemctl --user enable --now antigravity-rpc.service"
+echo "Running '${BIN_NAME} install'..."
+"${INSTALL_DIR}/${BIN_NAME}" install "$@"

@@ -1,0 +1,311 @@
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const OP_HANDSHAKE: u32 = 0;
+pub const OP_FRAME: u32 = 1;
+pub const OP_CLOSE: u32 = 2;
+pub const OP_PING: u32 = 3;
+pub const OP_PONG: u32 = 4;
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_nonce() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("ag-{}-{}-{}", std::process::id(), ts, seq)
+}
+
+#[cfg(unix)]
+type IpcStream = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+
+pub struct DiscordIpcClient {
+    client_id: String,
+    stream: Option<IpcStream>,
+    connected_path: Option<String>,
+}
+
+impl DiscordIpcClient {
+    pub fn new(client_id: impl Into<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            stream: None,
+            connected_path: None,
+        }
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn set_client_id(&mut self, new_id: String) {
+        if self.client_id != new_id {
+            self.close();
+            self.client_id = new_id;
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    pub fn connected_path(&self) -> Option<&str> {
+        self.connected_path.as_deref()
+    }
+
+    /// Finds candidate Discord IPC endpoints across native installs, Flatpak, Snap, and Vesktop.
+    pub fn candidate_endpoints() -> Vec<String> {
+        let mut candidates = Vec::new();
+
+        #[cfg(windows)]
+        {
+            for i in 0..10 {
+                candidates.push(format!(r"\\.\pipe\discord-ipc-{}", i));
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let mut base_dirs = Vec::new();
+            if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+                if !xdg.is_empty() {
+                    base_dirs.push(std::path::PathBuf::from(xdg));
+                }
+            }
+            if let Some(uid) = crate::config::current_uid() {
+                let run_user = std::path::PathBuf::from(format!("/run/user/{}", uid));
+                if !base_dirs.contains(&run_user) {
+                    base_dirs.push(run_user);
+                }
+            }
+            if let Ok(tmp) = std::env::var("TMPDIR") {
+                if !tmp.is_empty() {
+                    base_dirs.push(std::path::PathBuf::from(tmp));
+                }
+            }
+            for fallback in ["/tmp", "/var/tmp"] {
+                let p = std::path::PathBuf::from(fallback);
+                if !base_dirs.contains(&p) {
+                    base_dirs.push(p);
+                }
+            }
+
+            // Subdirectories used by sandboxed Discord clients (Flatpak, Snap, Vesktop, ArmCord)
+            const SUBDIRS: &[&str] = &[
+                "",
+                "app/com.discordapp.Discord",
+                "app/com.discordapp.DiscordCanary",
+                "app/com.discordapp.DiscordPTB",
+                "app/dev.vencord.Vesktop",
+                "app/io.github.armcord.ArmCord",
+                "snap.discord",
+                "snap.discord-canary",
+            ];
+
+            for base in base_dirs {
+                if !base.exists() {
+                    continue;
+                }
+                for sub in SUBDIRS {
+                    let dir = if sub.is_empty() {
+                        base.clone()
+                    } else {
+                        base.join(sub)
+                    };
+                    if !dir.exists() {
+                        continue;
+                    }
+                    for i in 0..10 {
+                        let sock = dir.join(format!("discord-ipc-{}", i));
+                        if sock.exists() {
+                            candidates.push(sock.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        candidates
+    }
+
+    pub fn connect(&mut self) -> Result<String, String> {
+        self.close();
+        let endpoints = Self::candidate_endpoints();
+        if endpoints.is_empty() {
+            return Err("Discord IPC socket/pipe not found (is Discord running?)".to_string());
+        }
+
+        let mut last_err = String::new();
+        for endpoint in endpoints {
+            match self.try_connect_endpoint(&endpoint) {
+                Ok(()) => return Ok(endpoint),
+                Err(e) => {
+                    last_err = format!("{}: {}", endpoint, e);
+                    self.close();
+                }
+            }
+        }
+
+        Err(if last_err.is_empty() {
+            "Failed to connect to any Discord IPC endpoint".to_string()
+        } else {
+            last_err
+        })
+    }
+
+    fn try_connect_endpoint(&mut self, endpoint: &str) -> Result<(), String> {
+        #[cfg(unix)]
+        let stream = {
+            let s = std::os::unix::net::UnixStream::connect(endpoint)
+                .map_err(|e| format!("connect error: {}", e))?;
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            s
+        };
+
+        #[cfg(windows)]
+        let stream = {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(endpoint)
+                .map_err(|e| format!("pipe open error: {}", e))?
+        };
+
+        self.stream = Some(stream);
+        self.connected_path = Some(endpoint.to_string());
+
+        let handshake = json!({
+            "v": 1,
+            "client_id": self.client_id,
+        });
+        self.write_packet(OP_HANDSHAKE, &handshake)?;
+
+        let (op, resp) = self.read_packet()?;
+        if op == OP_FRAME && resp.get("cmd").and_then(Value::as_str) == Some("DISPATCH") {
+            Ok(())
+        } else {
+            Err(format!(
+                "unexpected handshake response (op={}): {}",
+                op, resp
+            ))
+        }
+    }
+
+    pub fn set_activity(&mut self, activity: Option<&Value>) -> Result<(), String> {
+        if !self.is_connected() {
+            self.connect()?;
+        }
+
+        let payload = json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": std::process::id(),
+                "activity": activity,
+            },
+            "nonce": next_nonce(),
+        });
+
+        if let Err(e) = self.write_packet(OP_FRAME, &payload) {
+            self.close();
+            return Err(e);
+        }
+
+        // Read response, transparently replying to PING frames if Discord sends one.
+        for _ in 0..3 {
+            match self.read_packet() {
+                Ok((OP_PING, ping_body)) => {
+                    let _ = self.write_packet(OP_PONG, &ping_body);
+                }
+                Ok((OP_CLOSE, body)) => {
+                    self.close();
+                    return Err(format!("Discord closed IPC connection: {}", body));
+                }
+                Ok((OP_FRAME, resp)) => {
+                    if resp.get("evt").and_then(Value::as_str) == Some("ERROR") {
+                        let msg = resp
+                            .pointer("/data/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown Discord RPC error");
+                        return Err(format!("Discord RPC error: {}", msg));
+                    }
+                    return Ok(());
+                }
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    self.close();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clear_activity(&mut self) -> Result<(), String> {
+        if !self.is_connected() {
+            return Ok(());
+        }
+        self.set_activity(None)
+    }
+
+    pub fn close(&mut self) {
+        self.stream = None;
+        self.connected_path = None;
+    }
+
+    fn write_packet(&mut self, opcode: u32, payload: &Value) -> Result<(), String> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| "Discord IPC not connected".to_string())?;
+        let data = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&opcode.to_le_bytes());
+        header[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+
+        stream
+            .write_all(&header)
+            .and_then(|_| stream.write_all(&data))
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("IPC write failed: {}", e))
+    }
+
+    fn read_packet(&mut self) -> Result<(u32, Value), String> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| "Discord IPC not connected".to_string())?;
+
+        let mut header = [0u8; 8];
+        stream
+            .read_exact(&mut header)
+            .map_err(|e| format!("IPC header read failed: {}", e))?;
+
+        let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if len > 1024 * 1024 {
+            return Err(format!("IPC payload too large: {} bytes", len));
+        }
+
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            stream
+                .read_exact(&mut buf)
+                .map_err(|e| format!("IPC payload read failed: {}", e))?;
+        }
+
+        let value = if buf.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&buf).unwrap_or(Value::Null)
+        };
+        Ok((opcode, value))
+    }
+}
