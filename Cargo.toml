@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-rpc"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 description = "Fast, privacy-first Discord Rich Presence daemon, hook client, and CLI for Google Antigravity"
 license = "MIT"

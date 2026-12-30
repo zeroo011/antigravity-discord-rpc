@@ -1,4 +1,4 @@
-use crate::config::{config_path, home_dir, Config};
+use crate::config::{atomic_write, config_path, home_dir, Config};
 use crate::discord_ipc::DiscordIpcClient;
 use crate::ipc_channel::{send_control, IpcRequest, IpcResponse};
 use crate::process_monitor::is_antigravity_running;
@@ -68,17 +68,25 @@ pub fn build_hook_entry(bin_path: &str) -> Value {
 }
 
 pub fn install_hooks(target: &Path, bin_path: &str) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create hooks dir {:?}: {}", parent, e))?;
-    }
-
     let mut root: Map<String, Value> = if target.exists() {
-        fs::read_to_string(target)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        let raw = fs::read_to_string(target)
+            .map_err(|e| format!("Failed to read existing {:?}: {}", target, e))?;
+        if raw.trim().is_empty() {
+            Map::new()
+        } else {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "Existing hooks file {:?} contains invalid JSON ({}). Fix it first so other hooks are not lost.",
+                    target, e
+                )
+            })?;
+            parsed.as_object().cloned().ok_or_else(|| {
+                format!(
+                    "Existing hooks file {:?} must be a JSON object at top level.",
+                    target
+                )
+            })?
+        }
     } else {
         Map::new()
     };
@@ -86,8 +94,7 @@ pub fn install_hooks(target: &Path, bin_path: &str) -> Result<(), String> {
     root.insert(HOOK_KEY.to_string(), build_hook_entry(bin_path));
     let pretty = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| format!("Failed to serialize hooks.json: {}", e))?;
-    fs::write(target, format!("{}\n", pretty))
-        .map_err(|e| format!("Failed to write hooks.json {:?}: {}", target, e))
+    atomic_write(target, &format!("{}\n", pretty))
 }
 
 pub fn uninstall_hooks(target: &Path) -> Result<bool, String> {
@@ -103,8 +110,7 @@ pub fn uninstall_hooks(target: &Path) -> Result<bool, String> {
     if removed {
         let pretty = serde_json::to_string_pretty(&Value::Object(root))
             .map_err(|e| format!("Failed to serialize hooks.json: {}", e))?;
-        fs::write(target, format!("{}\n", pretty))
-            .map_err(|e| format!("Failed to write {:?}: {}", target, e))?;
+        atomic_write(target, &format!("{}\n", pretty))?;
     }
     Ok(removed)
 }

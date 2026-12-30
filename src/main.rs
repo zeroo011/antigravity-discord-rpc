@@ -1,5 +1,5 @@
 use antigravity_rpc::config::{
-    config_path, Config, DiscordButton, Language, PrivacyLevel, TimerMode,
+    config_path, parse_duration_secs, Config, DiscordButton, Language, PrivacyLevel, TimerMode,
 };
 use antigravity_rpc::daemon::RpcDaemon;
 use antigravity_rpc::hook::run_hook;
@@ -147,52 +147,6 @@ enum ConfigAction {
     ButtonClear,
 }
 
-fn parse_duration_secs(input: &str) -> Result<u64, String> {
-    let s = input.trim().to_lowercase();
-    if s.is_empty() {
-        return Err("Duration cannot be empty".to_string());
-    }
-    if let Ok(plain_secs) = s.parse::<u64>() {
-        return Ok(plain_secs);
-    }
-
-    let mut total: u64 = 0;
-    let mut num = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_digit() {
-            num.push(ch);
-        } else {
-            let val: u64 = num
-                .parse()
-                .map_err(|_| format!("Invalid duration '{}'. Examples: 30m, 1h, 90s", input))?;
-            num.clear();
-            let mult = match ch {
-                's' => 1,
-                'm' => 60,
-                'h' => 3600,
-                'd' => 86400,
-                _ => {
-                    return Err(format!(
-                        "Unknown duration unit '{}' in '{}'. Use s, m, h, or d",
-                        ch, input
-                    ))
-                }
-            };
-            total = total.saturating_add(val.saturating_mul(mult));
-        }
-    }
-    if !num.is_empty() {
-        let val: u64 = num
-            .parse()
-            .map_err(|_| format!("Invalid duration '{}'", input))?;
-        total = total.saturating_add(val);
-    }
-    if total == 0 {
-        return Err("Duration must be greater than 0".to_string());
-    }
-    Ok(total)
-}
-
 fn parse_optional_bool(val: &str) -> Result<Option<bool>, String> {
     match val.trim().to_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(Some(true)),
@@ -224,12 +178,19 @@ fn notify_daemon_reload(port: u16) {
 
 fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
     let mut cfg = Config::load_file_or_default();
+    let old_port = cfg.behavior.ipc_port;
+    let mut port_changed = false;
+
     match key.trim().to_lowercase().as_str() {
         "client-id" | "client_id" | "discord.client_id" => {
-            if value.trim().is_empty() {
-                return Err("client-id cannot be empty".to_string());
+            let trimmed = value.trim();
+            if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Err(
+                    "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
+                        .to_string(),
+                );
             }
-            cfg.discord.client_id = value.trim().to_string();
+            cfg.discord.client_id = trimmed.to_string();
         }
         "large-image" | "large_image" | "discord.large_image" => {
             cfg.discord.large_image = value.trim().to_string();
@@ -291,10 +252,15 @@ fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
             cfg.behavior.clear_on_antigravity_exit = parse_bool(value)?;
         }
         "ipc-port" | "ipc_port" => {
-            cfg.behavior.ipc_port = value
+            let parsed = value
                 .trim()
                 .parse::<u16>()
                 .map_err(|_| "ipc-port must be a valid port (1..65535)".to_string())?;
+            if parsed == 0 {
+                return Err("ipc-port must be a valid port (1..65535)".to_string());
+            }
+            port_changed = parsed != old_port;
+            cfg.behavior.ipc_port = parsed;
         }
         other => {
             return Err(format!(
@@ -309,20 +275,29 @@ fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
 
     let saved = cfg.save()?;
     println!("Updated '{}' = '{}' in {}", key, value, saved.display());
-    notify_daemon_reload(cfg.behavior.ipc_port);
+    if port_changed {
+        println!("Note: Run `antigravity-rpc restart` for the new ipc-port to take effect.");
+    } else {
+        notify_daemon_reload(old_port);
+    }
     Ok(())
 }
 
 fn main() -> ExitCode {
     // Ultra-fast path for hook invocations: avoids full clap overhead if invoked as `antigravity-rpc hook --event X`
-    // and maintains compatibility with legacy `--hook --event X` invocations.
+    // and maintains compatibility with legacy `--hook --event X` / `--event=X` invocations.
     let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.len() >= 4
-        && (raw_args[1] == "hook" || raw_args[1] == "--hook")
-        && raw_args[2] == "--event"
-    {
-        run_hook(&raw_args[3]);
-        return ExitCode::SUCCESS;
+    if raw_args.len() >= 3 && (raw_args[1] == "hook" || raw_args[1] == "--hook") {
+        if raw_args.len() >= 4 && raw_args[2] == "--event" {
+            run_hook(&raw_args[3]);
+            return ExitCode::SUCCESS;
+        }
+        if let Some(ev) = raw_args[2].strip_prefix("--event=") {
+            if !ev.is_empty() {
+                run_hook(ev);
+                return ExitCode::SUCCESS;
+            }
+        }
     }
 
     match run_cli() {
@@ -350,7 +325,14 @@ fn run_cli() -> Result<(), String> {
         }) => {
             let mut cfg = Config::load();
             if let Some(id) = client_id {
-                cfg.discord.client_id = id;
+                let trimmed = id.trim();
+                if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(
+                        "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
+                            .to_string(),
+                    );
+                }
+                cfg.discord.client_id = trimmed.to_string();
             }
             let mut daemon = RpcDaemon::new(cfg, debug);
             daemon.run(replace)
@@ -375,7 +357,14 @@ fn run_cli() -> Result<(), String> {
                 cfg.behavior.language = l;
             }
             if let Some(id) = client_id {
-                cfg.discord.client_id = id;
+                let trimmed = id.trim();
+                if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(
+                        "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
+                            .to_string(),
+                    );
+                }
+                cfg.discord.client_id = trimmed.to_string();
             }
 
             let saved_cfg = cfg.save()?;
@@ -614,8 +603,18 @@ fn run_cli() -> Result<(), String> {
                 Ok(())
             }
             ConfigAction::ButtonAdd { label, url } => {
-                if !url.starts_with("http://") && !url.starts_with("https://") {
-                    return Err("Button URL must start with http:// or https://".to_string());
+                let label_trimmed = label.trim();
+                let url_trimmed = url.trim();
+                if label_trimmed.is_empty() || label_trimmed.chars().count() > 32 {
+                    return Err("Button label must be between 1 and 32 characters".to_string());
+                }
+                if (!url_trimmed.starts_with("http://") && !url_trimmed.starts_with("https://"))
+                    || url_trimmed.len() > 512
+                {
+                    return Err(
+                        "Button URL must start with http:// or https:// and be <= 512 bytes"
+                            .to_string(),
+                    );
                 }
                 let mut cfg = Config::load_file_or_default();
                 if cfg.discord.buttons.len() >= 2 {
@@ -624,7 +623,10 @@ fn run_cli() -> Result<(), String> {
                             .to_string(),
                     );
                 }
-                cfg.discord.buttons.push(DiscordButton { label, url });
+                cfg.discord.buttons.push(DiscordButton {
+                    label: label_trimmed.to_string(),
+                    url: url_trimmed.to_string(),
+                });
                 let saved = cfg.save()?;
                 println!("Added Discord RPC button in {}", saved.display());
                 notify_daemon_reload(cfg.behavior.ipc_port);
@@ -646,7 +648,14 @@ fn run_cli() -> Result<(), String> {
         Some(Commands::Test { client_id }) => {
             let mut cfg = Config::load();
             if let Some(id) = client_id {
-                cfg.discord.client_id = id;
+                let trimmed = id.trim();
+                if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(
+                        "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
+                            .to_string(),
+                    );
+                }
+                cfg.discord.client_id = trimmed.to_string();
             }
             let mut daemon = RpcDaemon::new(cfg, true);
             daemon.send_test_presence()

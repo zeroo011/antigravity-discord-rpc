@@ -274,6 +274,98 @@ pub struct Config {
     pub texts: CustomTexts,
 }
 
+/// Writes bytes atomically using a temporary sibling file + rename so concurrent readers
+/// (such as fast hook processes) never observe a half-written or truncated file.
+pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
+    }
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, std::process::id()));
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Failed to write temp file {:?}: {}", tmp_path, e))?;
+
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // On Windows, rename over an existing file can fail if a reader holds a handle briefly.
+            let fallback = fs::write(path, content);
+            let _ = fs::remove_file(&tmp_path);
+            fallback.map_err(|e| {
+                format!(
+                    "Failed to write {:?} (rename err: {}, fallback err: {})",
+                    path, rename_err, e
+                )
+            })
+        }
+    }
+}
+
+/// Parses human durations like "30m", "1h", "1h30m", "90s", or plain seconds.
+/// Rejects zero and caps at 365 days (31_536_000s) to prevent overflow/panics.
+pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
+    const MAX_PAUSE_SECS: u64 = 365 * 86_400;
+    let s = input.trim().to_lowercase();
+    if s.is_empty() {
+        return Err("Duration cannot be empty".to_string());
+    }
+    if let Ok(plain_secs) = s.parse::<u64>() {
+        if plain_secs == 0 {
+            return Err("Duration must be greater than 0".to_string());
+        }
+        if plain_secs > MAX_PAUSE_SECS {
+            return Err(
+                "Duration exceeds maximum of 365 days (omit duration to pause indefinitely)"
+                    .to_string(),
+            );
+        }
+        return Ok(plain_secs);
+    }
+
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let val: u64 = num
+                .parse()
+                .map_err(|_| format!("Invalid duration '{}'. Examples: 30m, 1h, 90s", input))?;
+            num.clear();
+            let mult: u64 = match ch {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86400,
+                _ => {
+                    return Err(format!(
+                        "Unknown duration unit '{}' in '{}'. Use s, m, h, or d",
+                        ch, input
+                    ))
+                }
+            };
+            total = total.saturating_add(val.saturating_mul(mult));
+        }
+    }
+    if !num.is_empty() {
+        let val: u64 = num
+            .parse()
+            .map_err(|_| format!("Invalid duration '{}'", input))?;
+        total = total.saturating_add(val);
+    }
+    if total == 0 {
+        return Err("Duration must be greater than 0".to_string());
+    }
+    if total > MAX_PAUSE_SECS {
+        return Err(
+            "Duration exceeds maximum of 365 days (omit duration to pause indefinitely)"
+                .to_string(),
+        );
+    }
+    Ok(total)
+}
+
 impl Config {
     /// Loads effective runtime configuration (config.toml + environment variable overrides).
     pub fn load() -> Self {
@@ -301,10 +393,6 @@ impl Config {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create config dir {:?}: {}", parent, e))?;
-        }
         let body = toml::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize config: {}", e))?;
         let header = "# Antigravity Discord RPC configuration\n\
@@ -312,8 +400,7 @@ impl Config {
                       # Privacy levels: strict | balanced | detailed\n\
                       # Timer modes:    session | task | off\n\
                       # Languages:      ru | en\n\n";
-        fs::write(path, format!("{}{}", header, body))
-            .map_err(|e| format!("Failed to write config {:?}: {}", path, e))
+        atomic_write(path, &format!("{}{}", header, body))
     }
 
     pub fn apply_env_overrides(&mut self) {

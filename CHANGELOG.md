@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.3] - 2026-12-30
+
+### Fixed
+- **IPC Race Condition**: Recorded the bound Unix socket `(dev, ino)` in `LocalIpcServer` and verify inode ownership before unlinking on drop, preventing a shutting-down daemon from accidentally deleting a replacement daemon's live socket; `--replace` now waits cleanly up to 3s for the previous daemon to exit.
+- **CPU / Reconnect Loop**: Prevented the 250 ms debounce flush loop from repeatedly attempting Discord IPC reconnects when Discord is closed; reconnect attempts now stay strictly throttled to every 5 seconds.
+- **Daemon Crash Prevention & Sleep**: Replaced `Instant` timed-pause math with overflow-safe wall-clock timestamps (`SystemTime`) so huge durations can never panic the daemon and timed pauses expire accurately across system sleep.
+- **Privacy Bypass**: Fixed `is_ignored_path` to strip quotes/shell punctuation (`"`, `'`, `;`, `` ` ``) and inspect `flag=path` values (e.g., `--env-file=.env`), and tokenize `toolSummary` in `run_command` so quoted or embedded sensitive paths are always redacted.
+- **Config & Hooks Safety**: Write `config.toml` and `hooks.json` atomically via temp-file rename; refuse to silently overwrite a syntactically invalid `hooks.json`; keep the previous valid config when `config.toml` has a temporary edit syntax error.
+- **CLI & Discord Payload Validation**: Rejected `pause 0`, durations over 365 days, `ipc-port 0`, non-numeric `client-id`, and Discord buttons exceeding 32-char labels or 512-byte URLs; capped hook stdin reads at 4 MB; supported `--event=<EVENT>` on the hook fast path.
+
 ## [2.0.2] - 2026-12-30
 
 ### Fixed

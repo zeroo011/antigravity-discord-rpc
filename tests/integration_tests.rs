@@ -1,4 +1,4 @@
-use antigravity_rpc::config::{Config, Language, PrivacyLevel};
+use antigravity_rpc::config::{parse_duration_secs, Config, Language, PrivacyLevel};
 use antigravity_rpc::hook::{is_ignored_tool, parse_hook_payload};
 use antigravity_rpc::installer::{install_hooks, is_hooks_installed, uninstall_hooks};
 use antigravity_rpc::ipc_channel::{
@@ -441,4 +441,106 @@ fn test_linux_appimage_and_windows_exe_matching() {
 #[test]
 fn test_unix_uid_always_available() {
     assert!(antigravity_rpc::config::current_uid().is_some());
+}
+
+#[test]
+fn test_parse_duration_edge_cases() {
+    assert_eq!(parse_duration_secs("45").unwrap(), 45);
+    assert_eq!(parse_duration_secs("30m").unwrap(), 1800);
+    assert_eq!(parse_duration_secs("1h30m").unwrap(), 5400);
+    assert!(parse_duration_secs("0").is_err());
+    assert!(parse_duration_secs("0m").is_err());
+    assert!(parse_duration_secs("").is_err());
+    // Must reject huge durations instead of overflowing/panicking Instant/SystemTime
+    assert!(parse_duration_secs("999999999999999s").is_err());
+    assert!(parse_duration_secs("9999d").is_err());
+}
+
+#[test]
+fn test_quoted_and_flag_ignored_paths_in_commands() {
+    let mut cfg = Config::default();
+    cfg.privacy.level = PrivacyLevel::Detailed;
+
+    // Quoted .env in shell command
+    let raw1 = json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "cat \"/app/.env\"; echo ok" }
+        }
+    });
+    let ev1 = parse_hook_payload("PreToolUse", &raw1, &cfg).unwrap();
+    assert!(ev1.sensitive_context, "Quoted .env must trigger redaction");
+    assert!(ev1.command_summary.is_none());
+
+    // flag=path format (--env-file=.env.prod)
+    let raw2 = json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "docker compose --env-file=.env.prod up" }
+        }
+    });
+    let ev2 = parse_hook_payload("PreToolUse", &raw2, &cfg).unwrap();
+    assert!(
+        ev2.sensitive_context,
+        "--env-file=.env.prod must trigger redaction"
+    );
+    assert!(ev2.command_summary.is_none());
+
+    // Sensitive filename mentioned inside toolSummary sentence
+    let raw3 = json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "ls", "toolSummary": "Inspect .env values" }
+        }
+    });
+    let ev3 = parse_hook_payload("PreToolUse", &raw3, &cfg).unwrap();
+    assert!(
+        ev3.sensitive_context,
+        "toolSummary mentioning .env must trigger redaction"
+    );
+    assert!(ev3.command_summary.is_none());
+}
+
+#[test]
+fn test_install_hooks_refuses_to_clobber_invalid_json() {
+    let tmp = std::env::temp_dir().join(format!("ag_rpc_badjson_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let hooks_file = tmp.join("hooks.json");
+    let broken = "{ \"my-custom-hook\": { broken json }";
+    std::fs::write(&hooks_file, broken).unwrap();
+
+    let res = install_hooks(&hooks_file, "/usr/local/bin/antigravity-rpc");
+    assert!(res.is_err(), "install_hooks must fail on corrupted JSON");
+    // Original file content must remain completely untouched
+    assert_eq!(std::fs::read_to_string(&hooks_file).unwrap(), broken);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unix_socket_drop_preserves_replaced_socket_inode() {
+    let tmp = std::env::temp_dir().join(format!("ag_rpc_sock_race_{}.sock", std::process::id()));
+    std::env::set_var("ANTIGRAVITY_RPC_SOCKET", &tmp);
+
+    let (server1, _rx1) = LocalIpcServer::start(49186).unwrap();
+    assert!(tmp.exists());
+
+    // Simulate a replacement daemon unlinking and binding a new socket at the same path
+    let (server2, _rx2) = LocalIpcServer::start(49187).unwrap();
+    assert!(tmp.exists());
+
+    // Dropping the old server MUST NOT delete the new server's socket
+    drop(server1);
+    assert!(
+        tmp.exists(),
+        "Dropping old LocalIpcServer must not unlink replacement socket"
+    );
+
+    drop(server2);
+    assert!(
+        !tmp.exists(),
+        "Dropping active LocalIpcServer should clean up its own socket"
+    );
+    std::env::remove_var("ANTIGRAVITY_RPC_SOCKET");
 }

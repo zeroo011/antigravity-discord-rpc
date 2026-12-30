@@ -3,7 +3,7 @@ use crate::discord_ipc::DiscordIpcClient;
 use crate::ipc_channel::{
     send_control, DaemonStatus, IncomingRequest, IpcRequest, IpcResponse, LocalIpcServer,
 };
-use crate::privacy::{render_status, ActivityKind, HookEvent, RenderedStatus};
+use crate::privacy::{render_status, truncate_chars, ActivityKind, HookEvent, RenderedStatus};
 use crate::process_monitor::is_antigravity_running;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +54,8 @@ pub struct RpcDaemon {
     task_start_ts: i64,
     last_event_time: Instant,
     antigravity_running: bool,
-    paused_until: Option<Option<Instant>>, // None = active, Some(None) = indefinite pause, Some(Some(t)) = timed pause
+    /// None = active, Some(None) = indefinite pause, Some(Some(unix_ts)) = wall-clock timed pause.
+    paused_until_ts: Option<Option<i64>>,
     current_event: HookEvent,
     current_rendered: RenderedStatus,
     pending_flush: bool,
@@ -90,7 +91,7 @@ impl RpcDaemon {
             task_start_ts: now_ts,
             last_event_time: Instant::now(),
             antigravity_running: false,
-            paused_until: None,
+            paused_until_ts: None,
             current_event: idle_event,
             current_rendered: rendered,
             pending_flush: false,
@@ -100,12 +101,12 @@ impl RpcDaemon {
     }
 
     fn is_paused(&self) -> bool {
-        self.paused_until.is_some()
+        self.paused_until_ts.is_some()
     }
 
     fn pause_remaining_secs(&self) -> Option<u64> {
-        match self.paused_until {
-            Some(Some(until)) => Some(until.saturating_duration_since(Instant::now()).as_secs()),
+        match self.paused_until_ts {
+            Some(Some(until_ts)) => Some(until_ts.saturating_sub(unix_timestamp()).max(0) as u64),
             _ => None,
         }
     }
@@ -166,7 +167,7 @@ impl RpcDaemon {
             activity.insert("assets".to_string(), Value::Object(assets));
         }
 
-        // Optional Discord RPC buttons (max 2)
+        // Optional Discord RPC buttons (max 2; Discord enforces label <= 32 chars and URL <= 512 chars)
         if !self.config.discord.buttons.is_empty() {
             let btns: Vec<Value> = self
                 .config
@@ -174,8 +175,17 @@ impl RpcDaemon {
                 .buttons
                 .iter()
                 .take(2)
-                .filter(|b| !b.label.trim().is_empty() && b.url.starts_with("http"))
-                .map(|b| json!({ "label": b.label, "url": b.url }))
+                .filter(|b| {
+                    !b.label.trim().is_empty()
+                        && (b.url.starts_with("http://") || b.url.starts_with("https://"))
+                        && b.url.len() <= 512
+                })
+                .map(|b| {
+                    json!({
+                        "label": truncate_chars(b.label.trim(), 32),
+                        "url": b.url.trim(),
+                    })
+                })
                 .collect();
             if !btns.is_empty() {
                 activity.insert("buttons".to_string(), Value::Array(btns));
@@ -188,6 +198,13 @@ impl RpcDaemon {
     fn flush_presence(&mut self, force: bool) {
         if self.is_paused() || !self.antigravity_running {
             self.pending_flush = false;
+            return;
+        }
+
+        // Do not spin reconnecting on the 250ms debounce loop when Discord is offline;
+        // defer cleanly to the dedicated 5-second reconnect timer.
+        if !self.discord.is_connected() {
+            self.pending_flush = true;
             return;
         }
 
@@ -260,10 +277,26 @@ impl RpcDaemon {
     }
 
     fn reload_config(&mut self, reason: &str) {
-        let new_cfg = Config::load();
-        self.config_mtime = std::fs::metadata(config_path())
-            .and_then(|m| m.modified())
-            .ok();
+        let path = config_path();
+        self.config_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+
+        let mut new_cfg = if path.exists() {
+            match Config::load_from_path(&path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!(
+                        "{} Ignoring invalid config.toml ({}): {} — keeping previous settings",
+                        log_prefix("WARN"),
+                        reason,
+                        e
+                    );
+                    return;
+                }
+            }
+        } else {
+            Config::default()
+        };
+        new_cfg.apply_env_overrides();
 
         let client_changed = new_cfg.discord.client_id != self.config.discord.client_id;
         let changed = new_cfg != self.config;
@@ -277,6 +310,7 @@ impl RpcDaemon {
             self.discord
                 .set_client_id(self.config.discord.client_id.clone());
             self.last_sent_payload = None;
+            let _ = self.discord.connect();
         }
 
         if changed {
@@ -362,8 +396,11 @@ impl RpcDaemon {
                 }
             }
             IpcRequest::Pause { duration_secs } => {
-                let until = duration_secs.map(|s| Instant::now() + Duration::from_secs(s));
-                self.paused_until = Some(until);
+                let until_ts = duration_secs.map(|s| {
+                    let clamped = s.min(365 * 86_400) as i64;
+                    unix_timestamp().saturating_add(clamped)
+                });
+                self.paused_until_ts = Some(until_ts);
                 self.clear_presence();
                 let note = match duration_secs {
                     Some(s) => format!("Paused Discord presence for {}s", s),
@@ -375,7 +412,7 @@ impl RpcDaemon {
                 })
             }
             IpcRequest::Resume => {
-                self.paused_until = None;
+                self.paused_until_ts = None;
                 log_info!("Resumed Discord presence");
                 if self.antigravity_running {
                     self.flush_presence(true);
@@ -409,7 +446,14 @@ impl RpcDaemon {
                     data.pid
                 );
                 let _ = send_control(&IpcRequest::Shutdown, self.config.behavior.ipc_port);
-                std::thread::sleep(Duration::from_millis(350));
+                // Wait cleanly (up to 3s) for the previous daemon to finish clearing Discord and release IPC
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if send_control(&IpcRequest::GetStatus, self.config.behavior.ipc_port).is_err()
+                    {
+                        break;
+                    }
+                }
             } else {
                 return Err(format!(
                     "Another antigravity-rpc daemon is already running (PID {}). Use `antigravity-rpc restart`, `antigravity-rpc stop`, or `antigravity-rpc daemon --replace`.",
@@ -482,10 +526,10 @@ impl RpcDaemon {
             }
             last_wall_time = now_wall;
 
-            // Check timed pause expiration
-            if let Some(Some(until)) = self.paused_until {
-                if now >= until {
-                    self.paused_until = None;
+            // Check timed pause expiration using wall-clock time so sleep/suspend is respected accurately
+            if let Some(Some(until_ts)) = self.paused_until_ts {
+                if unix_timestamp() >= until_ts {
+                    self.paused_until_ts = None;
                     log_info!("Timed pause expired; resuming Discord presence");
                     if self.antigravity_running {
                         self.flush_presence(true);
@@ -493,8 +537,8 @@ impl RpcDaemon {
                 }
             }
 
-            // Flush debounced update once debounce window has elapsed
-            if self.pending_flush {
+            // Flush debounced update once debounce window has elapsed (only when Discord is connected)
+            if self.pending_flush && self.discord.is_connected() {
                 self.flush_presence(false);
             }
 

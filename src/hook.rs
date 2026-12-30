@@ -182,11 +182,14 @@ fn parse_tool_call(
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        // Check if command touches any ignored path pattern
+        // Check if command or summary touches any ignored path pattern (including quoted tokens & flag=path)
         let sensitive = cmd
             .split_whitespace()
             .any(|tok| is_ignored_path(tok, ignore))
-            || is_ignored_path(summary, ignore);
+            || is_ignored_path(summary, ignore)
+            || summary
+                .split_whitespace()
+                .any(|tok| is_ignored_path(tok, ignore));
 
         let command_summary = if sensitive {
             None
@@ -292,11 +295,16 @@ fn parse_tool_call(
 
 /// Executes the fast hook command: reads stdin JSON, sends event to daemon, writes hook response.
 pub fn run_hook(event_type: &str) {
+    const MAX_HOOK_STDIN_BYTES: u64 = 4 * 1024 * 1024;
     let mut raw_input = Value::Null;
 
     if !std::io::stdin().is_terminal() {
         let mut buf = String::new();
-        if std::io::stdin().read_to_string(&mut buf).is_ok() {
+        if std::io::stdin()
+            .take(MAX_HOOK_STDIN_BYTES)
+            .read_to_string(&mut buf)
+            .is_ok()
+        {
             let trimmed = buf.trim();
             if !trimmed.is_empty() {
                 if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {

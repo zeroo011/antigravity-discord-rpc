@@ -148,7 +148,7 @@ fn send_raw(
 
 pub struct LocalIpcServer {
     #[cfg(unix)]
-    unix_path: Option<std::path::PathBuf>,
+    unix_path: Option<(std::path::PathBuf, Option<(u64, u64)>)>,
 }
 
 impl LocalIpcServer {
@@ -173,7 +173,7 @@ impl LocalIpcServer {
 
         #[cfg(unix)]
         if bind_unix {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let sock_path = crate::config::unix_socket_path();
             if sock_path.exists() {
                 let _ = std::fs::remove_file(&sock_path);
@@ -184,7 +184,10 @@ impl LocalIpcServer {
                         &sock_path,
                         std::fs::Permissions::from_mode(0o600),
                     );
-                    bound_unix_path = Some(sock_path.clone());
+                    let dev_ino = std::fs::metadata(&sock_path)
+                        .ok()
+                        .map(|m| (m.dev(), m.ino()));
+                    bound_unix_path = Some((sock_path.clone(), dev_ino));
                     let tx_unix = tx.clone();
                     thread::Builder::new()
                         .name("ipc-unix".to_string())
@@ -250,8 +253,18 @@ impl LocalIpcServer {
 impl Drop for LocalIpcServer {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(path) = &self.unix_path {
-            let _ = std::fs::remove_file(path);
+        if let Some((path, expected_dev_ino)) = &self.unix_path {
+            use std::os::unix::fs::MetadataExt;
+            // Only remove the socket file if it still refers to the exact inode we bound,
+            // preventing a shutting-down daemon from unlinking a replacement daemon's live socket.
+            let should_remove = match (expected_dev_ino, std::fs::metadata(path)) {
+                (Some((dev, ino)), Ok(meta)) => meta.dev() == *dev && meta.ino() == *ino,
+                (None, Ok(_)) => true,
+                (_, Err(_)) => false,
+            };
+            if should_remove {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }

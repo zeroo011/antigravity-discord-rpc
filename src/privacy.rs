@@ -101,12 +101,37 @@ pub fn sanitize_filename(filepath: &str) -> Option<String> {
     }
 }
 
-/// Checks if a file path or text matches any user-configured `ignore_paths` glob patterns.
+/// Checks if a file path or shell token matches any user-configured `ignore_paths` glob patterns.
+/// Strips surrounding quotes/shell punctuation and also inspects the RHS of `flag=path` tokens.
 pub fn is_ignored_path(filepath: &str, ignore_patterns: &[String]) -> bool {
     if filepath.trim().is_empty() || ignore_patterns.is_empty() {
         return false;
     }
-    let normalized_path = filepath.trim().replace('\\', "/").to_lowercase();
+
+    let cleaned = filepath
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | ';' | ',' | '(' | ')' | '[' | ']'));
+    if cleaned.is_empty() {
+        return false;
+    }
+
+    if is_ignored_path_single(cleaned, ignore_patterns) {
+        return true;
+    }
+
+    // Handle tokens like `--env-file=.env` or `CONFIG=/home/user/secret.yaml`
+    if let Some((_, rhs)) = cleaned.split_once('=') {
+        let rhs_clean = rhs.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        if !rhs_clean.is_empty() && is_ignored_path_single(rhs_clean, ignore_patterns) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_ignored_path_single(cleaned: &str, ignore_patterns: &[String]) -> bool {
+    let normalized_path = cleaned.replace('\\', "/").to_lowercase();
     let basename = normalized_path.rsplit('/').next().unwrap_or("");
     let home = home_dir()
         .to_string_lossy()
