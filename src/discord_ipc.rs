@@ -97,16 +97,19 @@ impl DiscordIpcClient {
                 }
             }
 
-            // Subdirectories used by sandboxed Discord clients (Flatpak, Snap, Vesktop, ArmCord)
+            // Subdirectories used by sandboxed Discord clients (Flatpak, Snap, Vesktop, Equibop, ArmCord, Legcord)
             const SUBDIRS: &[&str] = &[
                 "",
                 "app/com.discordapp.Discord",
                 "app/com.discordapp.DiscordCanary",
                 "app/com.discordapp.DiscordPTB",
                 "app/dev.vencord.Vesktop",
+                "app/org.equicord.equibop",
                 "app/io.github.armcord.ArmCord",
+                "app/com.github.legcord.Legcord",
                 "snap.discord",
                 "snap.discord-canary",
+                "snap.discord-ptb",
             ];
 
             for base in base_dirs {
@@ -133,6 +136,31 @@ impl DiscordIpcClient {
         }
 
         candidates
+    }
+
+    /// Returns endpoints that currently appear reachable on this machine (used by `doctor`).
+    pub fn detected_endpoints() -> Vec<String> {
+        #[cfg(windows)]
+        {
+            Self::candidate_endpoints()
+                .into_iter()
+                .filter(|pipe| {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(pipe)
+                    {
+                        Ok(_) => true,
+                        // ERROR_PIPE_BUSY (231) means the pipe exists and Discord is running.
+                        Err(e) => e.raw_os_error() == Some(231),
+                    }
+                })
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            Self::candidate_endpoints()
+        }
     }
 
     pub fn connect(&mut self) -> Result<String, String> {
@@ -172,11 +200,30 @@ impl DiscordIpcClient {
 
         #[cfg(windows)]
         let stream = {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(endpoint)
-                .map_err(|e| format!("pipe open error: {}", e))?
+            const ERROR_PIPE_BUSY: i32 = 231;
+            let mut opened = None;
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(endpoint)
+                {
+                    Ok(f) => {
+                        opened = Some(f);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 2 => {
+                        last_err = format!("pipe busy: {}", e);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => {
+                        last_err = format!("pipe open error: {}", e);
+                        break;
+                    }
+                }
+            }
+            opened.ok_or(last_err)?
         };
 
         self.stream = Some(stream);
@@ -280,13 +327,14 @@ impl DiscordIpcClient {
             .as_mut()
             .ok_or_else(|| "Discord IPC not connected".to_string())?;
         let data = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&opcode.to_le_bytes());
-        header[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        // Combine header + payload into a single buffer for atomic writes on Windows Named Pipes & Unix sockets.
+        let mut packet = Vec::with_capacity(8 + data.len());
+        packet.extend_from_slice(&opcode.to_le_bytes());
+        packet.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&data);
 
         stream
-            .write_all(&header)
-            .and_then(|_| stream.write_all(&data))
+            .write_all(&packet)
             .and_then(|_| stream.flush())
             .map_err(|e| format!("IPC write failed: {}", e))
     }

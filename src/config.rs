@@ -350,11 +350,21 @@ pub fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(profile) = env::var("USERPROFILE") {
-            return PathBuf::from(profile);
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile);
+            }
+        }
+        if let (Ok(drive), Ok(path)) = (env::var("HOMEDRIVE"), env::var("HOMEPATH")) {
+            let combined = format!("{}{}", drive, path);
+            if !combined.trim().is_empty() {
+                return PathBuf::from(combined);
+            }
         }
     }
     if let Ok(home) = env::var("HOME") {
-        return PathBuf::from(home);
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
     }
     PathBuf::from(".")
 }
@@ -394,16 +404,11 @@ pub fn config_path() -> PathBuf {
 
 #[cfg(unix)]
 pub fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        return Some(meta.uid());
+    extern "C" {
+        fn getuid() -> u32;
     }
-    if let Ok(uid_str) = env::var("UID") {
-        if let Ok(uid) = uid_str.parse::<u32>() {
-            return Some(uid);
-        }
-    }
-    None
+    // SAFETY: POSIX `getuid()` is always safe to call and never fails.
+    Some(unsafe { getuid() })
 }
 
 #[cfg(unix)]
@@ -413,17 +418,31 @@ pub fn unix_socket_path() -> PathBuf {
             return PathBuf::from(custom.trim());
         }
     }
-    if let Ok(runtime) = env::var("XDG_RUNTIME_DIR") {
-        let p = PathBuf::from(&runtime);
-        if p.exists() {
-            return p.join("antigravity_discord_rpc.sock");
+
+    // On macOS, $TMPDIR differs between LaunchAgents, GUI apps, and terminal shells,
+    // so use a deterministic per-user socket path in /tmp (mode 0600).
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(uid) = current_uid() {
+            return PathBuf::from(format!("/tmp/antigravity_discord_rpc_{}.sock", uid));
         }
+        return PathBuf::from("/tmp/antigravity_discord_rpc.sock");
     }
-    if let Some(uid) = current_uid() {
-        let run_user = PathBuf::from(format!("/run/user/{}", uid));
-        if run_user.exists() {
-            return run_user.join("antigravity_discord_rpc.sock");
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(runtime) = env::var("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(&runtime);
+            if p.exists() {
+                return p.join("antigravity_discord_rpc.sock");
+            }
         }
+        if let Some(uid) = current_uid() {
+            let run_user = PathBuf::from(format!("/run/user/{}", uid));
+            if run_user.exists() {
+                return run_user.join("antigravity_discord_rpc.sock");
+            }
+        }
+        env::temp_dir().join("antigravity_discord_rpc.sock")
     }
-    env::temp_dir().join("antigravity_discord_rpc.sock")
 }

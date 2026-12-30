@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.0.0)"
+        description: "Release tag (e.g. v2.0.2)"
         required: true
         type: string
 
@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-linux-windows:
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -33,16 +33,6 @@ jobs:
             archive: tar.gz
             bin: antigravity-rpc
             cross: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: antigravity-rpc-macos-arm64
-            archive: tar.gz
-            bin: antigravity-rpc
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: antigravity-rpc-macos-x86_64
-            archive: tar.gz
-            bin: antigravity-rpc
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: antigravity-rpc-windows-x86_64
@@ -98,9 +88,47 @@ jobs:
             ${{ matrix.asset }}.zip
           if-no-files-found: ignore
 
+  # Build both macOS arm64 & x86_64 in a single runner to avoid queueing two macOS runners
+  build-macos:
+    name: Build macOS (arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Build macOS arm64 & x86_64
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Package macOS tarballs
+        run: |
+          mkdir -p dist-arm64 dist-x86_64
+          cp target/aarch64-apple-darwin/release/antigravity-rpc dist-arm64/antigravity-rpc
+          cp target/x86_64-apple-darwin/release/antigravity-rpc dist-x86_64/antigravity-rpc
+          tar -czf antigravity-rpc-macos-arm64.tar.gz -C dist-arm64 antigravity-rpc
+          tar -czf antigravity-rpc-macos-x86_64.tar.gz -C dist-x86_64 antigravity-rpc
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-rpc-macos
+          path: |
+            antigravity-rpc-macos-arm64.tar.gz
+            antigravity-rpc-macos-x86_64.tar.gz
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

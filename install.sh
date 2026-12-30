@@ -59,12 +59,24 @@ if [ "${1:-}" = "--from-source" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/C
     installed=true
 fi
 
-# 2. Try downloading prebuilt binary from GitHub Releases
-if [ "$installed" = false ] && command -v curl >/dev/null 2>&1; then
+# 2. Try downloading prebuilt binary from GitHub Releases (curl or wget)
+download_file() {
+    local url="$1"
+    local out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$out" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$out" "$url" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+if [ "$installed" = false ]; then
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
     echo "Downloading ${ASSET} from GitHub Releases..."
-    if curl -fsSL "$DOWNLOAD_URL" -o "${TMP_DIR}/${ASSET}" 2>/dev/null; then
+    if download_file "$DOWNLOAD_URL" "${TMP_DIR}/${ASSET}"; then
         tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
         if [ -f "${TMP_DIR}/${BIN_NAME}" ]; then
             install -m 755 "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
@@ -103,8 +115,12 @@ fi
 case ":$PATH:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
+        SHELL_RC="~/.bashrc"
+        if [ "$(uname -s)" = "Darwin" ] || [ "${SHELL:-}" = "/bin/zsh" ] || [ "${SHELL:-}" = "/usr/bin/zsh" ]; then
+            SHELL_RC="~/.zshrc"
+        fi
         echo ""
-        echo "Note: ${INSTALL_DIR} is not in your PATH. Add this to your shell profile:"
+        echo "Note: ${INSTALL_DIR} is not in your PATH. Add this to ${SHELL_RC}:"
         echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
         ;;
 esac

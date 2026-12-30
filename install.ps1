@@ -3,6 +3,11 @@
 
 $ErrorActionPreference = "Stop"
 
+# Ensure TLS 1.2 is enabled on Windows PowerShell 5.1 (GitHub requires TLS 1.2+)
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
 $Repo = "zeroo011/antigravity-discord-rpc"
 $BinName = "antigravity-rpc.exe"
 $InstallDir = if ($env:ANTIGRAVITY_RPC_INSTALL_DIR) { $env:ANTIGRAVITY_RPC_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "antigravity-rpc" }
@@ -19,8 +24,11 @@ $Installed = $false
 if (Test-Path $TargetExe) {
     try {
         & $TargetExe stop 2>$null | Out-Null
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 350
     } catch {}
+    # Force-stop fallback if an older/frozen instance is still holding the .exe lock
+    Get-Process -Name "antigravity-rpc" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 150
 }
 
 # 1. Try downloading prebuilt binary from GitHub Releases
@@ -53,11 +61,16 @@ if (-not $Installed) {
             $Installed = $true
         } else {
             Write-Host "Building from GitHub via cargo..."
-            cargo install --git "https://github.com/$Repo.git" --locked --force
-            $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin\$BinName"
-            if (Test-Path $CargoBin) {
-                Copy-Item -Path $CargoBin -Destination $TargetExe -Force
-                $Installed = $true
+            $CargoTmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ag-rpc-cargo-" + [System.Guid]::NewGuid().ToString("N"))
+            try {
+                cargo install --git "https://github.com/$Repo.git" --locked --force --root $CargoTmpRoot
+                $CargoBin = Join-Path $CargoTmpRoot "bin\$BinName"
+                if (Test-Path $CargoBin) {
+                    Copy-Item -Path $CargoBin -Destination $TargetExe -Force
+                    $Installed = $true
+                }
+            } finally {
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $CargoTmpRoot
             }
         }
     } else {

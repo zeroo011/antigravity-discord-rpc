@@ -174,6 +174,25 @@ pub fn restart_service() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let plist = launchd_plist_path();
+        if let Some(uid) = crate::config::current_uid() {
+            let service_target = format!("gui/{}/com.zeroo011.antigravity-rpc", uid);
+            let status = Command::new("launchctl")
+                .args(["kickstart", "-k", &service_target])
+                .status();
+            if status.map(|s| s.success()).unwrap_or(false) {
+                return Ok("Restarted macOS LaunchAgent via launchctl kickstart".to_string());
+            }
+            let domain = format!("gui/{}", uid);
+            let _ = Command::new("launchctl")
+                .args(["bootout", &domain, &plist.to_string_lossy()])
+                .status();
+            let boot = Command::new("launchctl")
+                .args(["bootstrap", &domain, &plist.to_string_lossy()])
+                .status();
+            if boot.map(|s| s.success()).unwrap_or(false) {
+                return Ok("Reloaded macOS LaunchAgent".to_string());
+            }
+        }
         let _ = Command::new("launchctl")
             .args(["unload", &plist.to_string_lossy()])
             .status();
@@ -213,12 +232,21 @@ fn systemd_service_path() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn install_systemd_service(bin_path: &str) -> Result<String, String> {
+    if !Path::new("/run/systemd/system").exists() {
+        return Ok(
+            "systemd is not active on this Linux system; start manually with `antigravity-rpc daemon &`."
+                .to_string(),
+        );
+    }
+
     let service_path = systemd_service_path();
     if let Some(parent) = service_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create systemd user dir: {}", e))?;
     }
 
+    // Escape `%` specifiers for systemd unit files
+    let escaped_bin = bin_path.replace('%', "%%");
     let unit = format!(
         "[Unit]\n\
          Description=Antigravity Discord Rich Presence Daemon\n\
@@ -226,13 +254,13 @@ fn install_systemd_service(bin_path: &str) -> Result<String, String> {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart=\"{}\" daemon\n\
+         ExecStart=\"{}\" daemon --replace\n\
          Restart=always\n\
          RestartSec=5\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        bin_path
+        escaped_bin
     );
 
     fs::write(&service_path, unit)
@@ -328,6 +356,7 @@ fn install_launchd_service(bin_path: &str) -> Result<String, String> {
     <array>
         <string>{bin}</string>
         <string>daemon</string>
+        <string>--replace</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -347,12 +376,27 @@ fn install_launchd_service(bin_path: &str) -> Result<String, String> {
     fs::write(&plist_path, plist)
         .map_err(|e| format!("Failed to write LaunchAgent plist: {}", e))?;
 
-    let _ = Command::new("launchctl")
-        .args(["unload", &plist_path.to_string_lossy()])
-        .status();
-    let _ = Command::new("launchctl")
-        .args(["load", "-w", &plist_path.to_string_lossy()])
-        .status();
+    let plist_str = plist_path.to_string_lossy().to_string();
+    let mut loaded = false;
+    if let Some(uid) = crate::config::current_uid() {
+        let domain = format!("gui/{}", uid);
+        let _ = Command::new("launchctl")
+            .args(["bootout", &domain, &plist_str])
+            .status();
+        let boot = Command::new("launchctl")
+            .args(["bootstrap", &domain, &plist_str])
+            .status();
+        loaded = boot.map(|s| s.success()).unwrap_or(false);
+    }
+
+    if !loaded {
+        let _ = Command::new("launchctl")
+            .args(["unload", &plist_str])
+            .status();
+        let _ = Command::new("launchctl")
+            .args(["load", "-w", &plist_str])
+            .status();
+    }
 
     Ok(format!(
         "Installed and loaded macOS LaunchAgent: {}",
@@ -363,8 +407,15 @@ fn install_launchd_service(bin_path: &str) -> Result<String, String> {
 #[cfg(target_os = "macos")]
 fn uninstall_launchd_service() -> Result<String, String> {
     let plist_path = launchd_plist_path();
+    let plist_str = plist_path.to_string_lossy().to_string();
+    if let Some(uid) = crate::config::current_uid() {
+        let domain = format!("gui/{}", uid);
+        let _ = Command::new("launchctl")
+            .args(["bootout", &domain, &plist_str])
+            .status();
+    }
     let _ = Command::new("launchctl")
-        .args(["unload", "-w", &plist_path.to_string_lossy()])
+        .args(["unload", "-w", &plist_str])
         .status();
     if plist_path.exists() {
         let _ = fs::remove_file(&plist_path);
@@ -373,13 +424,29 @@ fn uninstall_launchd_service() -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_vbs_launcher_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local)
+                .join("antigravity-rpc")
+                .join("launch-daemon.vbs");
+        }
+    }
+    home_dir().join(".antigravity-rpc-launch.vbs")
+}
+
+#[cfg(target_os = "windows")]
 fn spawn_windows_detached(bin_path: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const DETACHED_PROCESS: u32 = 0x00000008;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     Command::new(bin_path)
-        .arg("daemon")
+        .args(["daemon", "--replace"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .map_err(|e| format!("Failed to start daemon in background: {}", e))?;
@@ -394,7 +461,24 @@ fn install_windows_autostart(bin_path: &str) -> Result<String, String> {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
-    let cmd_value = format!("\"{}\" daemon", bin_path);
+    // Use a silent VBScript launcher with wscript.exe so Windows login never flashes a console window.
+    let vbs_path = windows_vbs_launcher_path();
+    if let Some(parent) = vbs_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let escaped_vbs_bin = bin_path.replace('"', "\"\"");
+    let vbs_content = format!(
+        "CreateObject(\"WScript.Shell\").Run \"\"\"{}\"\" daemon --replace\", 0, False\r\n",
+        escaped_vbs_bin
+    );
+    fs::write(&vbs_path, vbs_content).map_err(|e| {
+        format!(
+            "Failed to write Windows silent launcher {:?}: {}",
+            vbs_path, e
+        )
+    })?;
+
+    let cmd_value = format!("wscript.exe \"{}\"", vbs_path.display());
     let status = Command::new("reg")
         .args([
             "add",
@@ -412,7 +496,10 @@ fn install_windows_autostart(bin_path: &str) -> Result<String, String> {
 
     spawn_windows_detached(bin_path)?;
     if status.success() {
-        Ok("Registered Windows autostart (HKCU\\...\\Run) and started daemon".to_string())
+        Ok(format!(
+            "Registered silent Windows autostart ({}) and started daemon",
+            vbs_path.display()
+        ))
     } else {
         Ok("Started daemon (registry autostart registration returned non-zero)".to_string())
     }
@@ -431,6 +518,10 @@ fn uninstall_windows_autostart() -> Result<String, String> {
             "/f",
         ])
         .status();
+    let vbs_path = windows_vbs_launcher_path();
+    if vbs_path.exists() {
+        let _ = fs::remove_file(&vbs_path);
+    }
     Ok("Stopped daemon and removed Windows autostart entry".to_string())
 }
 
@@ -474,7 +565,7 @@ pub fn print_doctor() {
         }
     );
 
-    let endpoints = DiscordIpcClient::candidate_endpoints();
+    let endpoints = DiscordIpcClient::detected_endpoints();
     if endpoints.is_empty() {
         println!("Discord IPC:  not found (is Discord Desktop running?)");
     } else {

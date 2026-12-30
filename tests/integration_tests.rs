@@ -8,7 +8,7 @@ use antigravity_rpc::privacy::{
     is_ignored_path, render_status, sanitize_command, sanitize_filename, truncate_chars,
     ActivityKind, HookEvent,
 };
-use antigravity_rpc::process_monitor::matches_antigravity_process;
+use antigravity_rpc::process_monitor::{matches_antigravity_process, parse_macos_ps_line};
 use serde_json::json;
 use std::time::Duration;
 
@@ -389,4 +389,56 @@ fn test_stalled_ipc_client_does_not_block_server() {
         IpcRequest::HookEvent { event } => assert_eq!(event, ev),
         other => panic!("Expected HookEvent, got {:?}", other),
     }
+}
+
+#[test]
+fn test_macos_ps_line_with_spaces_in_app_bundle() {
+    let line = "  4821 /Applications/Google Antigravity.app/Contents/MacOS/Antigravity --ozone-platform=auto";
+    let (pid, args) = parse_macos_ps_line(line).unwrap();
+    assert_eq!(pid, "4821");
+    let exe_candidate = args.split(" --").next().unwrap_or(args).trim();
+    assert!(matches_antigravity_process(
+        "Antigravity",
+        exe_candidate,
+        args
+    ));
+
+    // macOS Electron helper process
+    let helper = "  4900 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer) --type=renderer";
+    let (_, h_args) = parse_macos_ps_line(helper).unwrap();
+    assert!(matches_antigravity_process("", "", h_args));
+
+    // Must still ignore antigravity-rpc itself on macOS
+    let self_line = "  5100 /Users/vlad/.local/bin/antigravity-rpc daemon --replace";
+    let (_, s_args) = parse_macos_ps_line(self_line).unwrap();
+    assert!(!matches_antigravity_process("antigravity-rpc", "", s_args));
+}
+
+#[test]
+fn test_linux_appimage_and_windows_exe_matching() {
+    // Linux AppImage mount path
+    assert!(matches_antigravity_process(
+        "antigravity-x86",
+        "/tmp/.mount_AntigrABC123/antigravity-app",
+        ""
+    ));
+    // Windows CLI & Desktop executables
+    assert!(matches_antigravity_process("agy.exe", "agy.exe", ""));
+    assert!(matches_antigravity_process(
+        "Antigravity-App.exe",
+        "Antigravity-App.exe",
+        ""
+    ));
+    // Never match our own binary on Windows
+    assert!(!matches_antigravity_process(
+        "antigravity-rpc.exe",
+        "antigravity-rpc.exe",
+        ""
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unix_uid_always_available() {
+    assert!(antigravity_rpc::config::current_uid().is_some());
 }
