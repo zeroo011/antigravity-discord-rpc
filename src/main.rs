@@ -33,6 +33,9 @@ enum Commands {
         /// Enable verbose debug logging
         #[arg(long)]
         debug: bool,
+        /// Stop an already-running daemon instance before starting
+        #[arg(long)]
+        replace: bool,
     },
 
     /// Internal fast hook entrypoint called by Antigravity hooks.json
@@ -220,7 +223,7 @@ fn notify_daemon_reload(port: u16) {
 }
 
 fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
-    let mut cfg = Config::load();
+    let mut cfg = Config::load_file_or_default();
     match key.trim().to_lowercase().as_str() {
         "client-id" | "client_id" | "discord.client_id" => {
             if value.trim().is_empty() {
@@ -338,15 +341,19 @@ fn run_cli() -> Result<(), String> {
             // Default action if run with no arguments: start daemon (preserves v1 ergonomics)
             let cfg = Config::load();
             let mut daemon = RpcDaemon::new(cfg, false);
-            daemon.run()
+            daemon.run(false)
         }
-        Some(Commands::Daemon { client_id, debug }) => {
+        Some(Commands::Daemon {
+            client_id,
+            debug,
+            replace,
+        }) => {
             let mut cfg = Config::load();
             if let Some(id) = client_id {
                 cfg.discord.client_id = id;
             }
             let mut daemon = RpcDaemon::new(cfg, debug);
-            daemon.run()
+            daemon.run(replace)
         }
         Some(Commands::Hook { event }) => {
             run_hook(&event);
@@ -360,7 +367,7 @@ fn run_cli() -> Result<(), String> {
             hooks_path,
             no_service,
         }) => {
-            let mut cfg = Config::load();
+            let mut cfg = Config::load_file_or_default();
             if let Some(p) = privacy {
                 cfg.privacy.level = p;
             }
@@ -473,7 +480,7 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         Some(Commands::Privacy { level }) => {
-            let mut cfg = Config::load();
+            let cfg = Config::load();
             match level {
                 None => {
                     println!("Privacy level:        {}", cfg.privacy.level);
@@ -507,8 +514,9 @@ fn run_cli() -> Result<(), String> {
                             Ok(())
                         }
                         _ => {
-                            cfg.privacy.level = new_level;
-                            let saved = cfg.save()?;
+                            let mut disk_cfg = Config::load_file_or_default();
+                            disk_cfg.privacy.level = new_level;
+                            let saved = disk_cfg.save()?;
                             println!(
                                 "Privacy set to '{}' in {} (daemon not running; takes effect on next start).",
                                 new_level,
@@ -577,7 +585,7 @@ fn run_cli() -> Result<(), String> {
             }
             ConfigAction::Set { key, value } => handle_config_set(&key, &value),
             ConfigAction::IgnoreAdd { pattern } => {
-                let mut cfg = Config::load();
+                let mut cfg = Config::load_file_or_default();
                 if !cfg.privacy.ignore_paths.contains(&pattern) {
                     cfg.privacy.ignore_paths.push(pattern.clone());
                     let saved = cfg.save()?;
@@ -589,7 +597,7 @@ fn run_cli() -> Result<(), String> {
                 Ok(())
             }
             ConfigAction::IgnoreRm { pattern } => {
-                let mut cfg = Config::load();
+                let mut cfg = Config::load_file_or_default();
                 let before = cfg.privacy.ignore_paths.len();
                 cfg.privacy.ignore_paths.retain(|p| p != &pattern);
                 if cfg.privacy.ignore_paths.len() < before {
@@ -609,7 +617,7 @@ fn run_cli() -> Result<(), String> {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err("Button URL must start with http:// or https://".to_string());
                 }
-                let mut cfg = Config::load();
+                let mut cfg = Config::load_file_or_default();
                 if cfg.discord.buttons.len() >= 2 {
                     return Err(
                         "Discord allows at most 2 RPC buttons. Run `antigravity-rpc config button-clear` first."
@@ -623,7 +631,7 @@ fn run_cli() -> Result<(), String> {
                 Ok(())
             }
             ConfigAction::ButtonClear => {
-                let mut cfg = Config::load();
+                let mut cfg = Config::load_file_or_default();
                 cfg.discord.buttons.clear();
                 let saved = cfg.save()?;
                 println!("Cleared Discord RPC buttons in {}", saved.display());

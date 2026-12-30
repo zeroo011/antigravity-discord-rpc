@@ -15,6 +15,14 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $TargetExe = Join-Path $InstallDir $BinName
 $Installed = $false
 
+# Stop any running daemon before replacing the binary (Windows locks running .exe files)
+if (Test-Path $TargetExe) {
+    try {
+        & $TargetExe stop 2>$null | Out-Null
+        Start-Sleep -Milliseconds 300
+    } catch {}
+}
+
 # 1. Try downloading prebuilt binary from GitHub Releases
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ag-rpc-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
@@ -60,7 +68,11 @@ if (-not $Installed) {
 
 # Add InstallDir to User PATH if missing
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($UserPath -notlike "*$InstallDir*") {
+if ([string]::IsNullOrWhiteSpace($UserPath)) {
+    [Environment]::SetEnvironmentVariable("Path", $InstallDir, "User")
+    $env:Path = "$env:Path;$InstallDir"
+    Write-Host "Added $InstallDir to User PATH." -ForegroundColor Green
+} elseif ($UserPath -notlike "*$InstallDir*") {
     [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
     $env:Path = "$env:Path;$InstallDir"
     Write-Host "Added $InstallDir to User PATH." -ForegroundColor Green

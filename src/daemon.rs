@@ -1,6 +1,8 @@
 use crate::config::{config_path, Config, TimerMode};
 use crate::discord_ipc::DiscordIpcClient;
-use crate::ipc_channel::{DaemonStatus, IncomingRequest, IpcRequest, IpcResponse, LocalIpcServer};
+use crate::ipc_channel::{
+    send_control, DaemonStatus, IncomingRequest, IpcRequest, IpcResponse, LocalIpcServer,
+};
 use crate::privacy::{render_status, ActivityKind, HookEvent, RenderedStatus};
 use crate::process_monitor::is_antigravity_running;
 use serde_json::{json, Value};
@@ -16,24 +18,28 @@ fn unix_timestamp() -> i64 {
         .unwrap_or(0)
 }
 
-fn log_time() -> String {
-    let secs = unix_timestamp().max(0) as u64;
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{:02}:{:02}:{:02}Z", h, m, s)
+fn log_prefix(level: &str) -> String {
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        format!("[{}]", level)
+    } else {
+        let secs = unix_timestamp().max(0) as u64;
+        let h = (secs / 3600) % 24;
+        let m = (secs / 60) % 60;
+        let s = secs % 60;
+        format!("[{:02}:{:02}:{:02}Z] [{}]", h, m, s, level)
+    }
 }
 
 macro_rules! log_info {
     ($($arg:tt)*) => {
-        eprintln!("[{}] [INFO] {}", log_time(), format!($($arg)*));
+        eprintln!("{} {}", log_prefix("INFO"), format!($($arg)*));
     };
 }
 
 macro_rules! log_debug {
     ($enabled:expr, $($arg:tt)*) => {
         if $enabled {
-            eprintln!("[{}] [DEBUG] {}", log_time(), format!($($arg)*));
+            eprintln!("{} {}", log_prefix("DEBUG"), format!($($arg)*));
         }
     };
 }
@@ -336,8 +342,11 @@ impl RpcDaemon {
                 })
             }
             IpcRequest::SetPrivacy { level } => {
+                // Persist only the privacy change to config.toml without baking temporary env overrides.
+                let mut disk_cfg = Config::load_file_or_default();
+                disk_cfg.privacy.level = level;
+                let save_res = disk_cfg.save();
                 self.config.privacy.level = level;
-                let save_res = self.config.save();
                 self.config_mtime = std::fs::metadata(config_path())
                     .and_then(|m| m.modified())
                     .ok();
@@ -389,7 +398,26 @@ impl RpcDaemon {
         }
     }
 
-    pub fn run(&mut self) -> Result<(), String> {
+    pub fn run(&mut self, replace_existing: bool) -> Result<(), String> {
+        // Prevent duplicate competing daemons on the same machine
+        if let Ok(IpcResponse::Status { data }) =
+            send_control(&IpcRequest::GetStatus, self.config.behavior.ipc_port)
+        {
+            if replace_existing {
+                log_info!(
+                    "Replacing existing antigravity-rpc daemon (PID {})...",
+                    data.pid
+                );
+                let _ = send_control(&IpcRequest::Shutdown, self.config.behavior.ipc_port);
+                std::thread::sleep(Duration::from_millis(350));
+            } else {
+                return Err(format!(
+                    "Another antigravity-rpc daemon is already running (PID {}). Use `antigravity-rpc restart`, `antigravity-rpc stop`, or `antigravity-rpc daemon --replace`.",
+                    data.pid
+                ));
+            }
+        }
+
         let running = Arc::new(AtomicBool::new(true));
         {
             let r = Arc::clone(&running);
@@ -425,7 +453,7 @@ impl RpcDaemon {
 
         let mut last_periodic_check = Instant::now();
         let mut last_reconnect_attempt = Instant::now();
-        let mut last_tick = Instant::now();
+        let mut last_wall_time = SystemTime::now();
 
         while running.load(Ordering::SeqCst) {
             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -435,17 +463,24 @@ impl RpcDaemon {
             }
 
             let now = Instant::now();
+            let now_wall = SystemTime::now();
 
-            // Detect system suspend/resume jump (>60s between 250ms ticks)
-            if now.duration_since(last_tick) > Duration::from_secs(60) {
-                log_info!("Detected system resume from sleep; resetting session state");
+            // Detect system suspend/resume using wall-clock jump (Instant/CLOCK_MONOTONIC pauses during sleep on Linux/macOS)
+            let wall_jumped = match now_wall.duration_since(last_wall_time) {
+                Ok(delta) => delta > Duration::from_secs(60),
+                Err(_) => true,
+            };
+            if wall_jumped {
+                log_info!(
+                    "Detected system resume from sleep or clock jump; resetting session state"
+                );
                 self.last_event_time = now;
                 self.session_start_ts = unix_timestamp();
                 self.task_start_ts = unix_timestamp();
                 self.discord.close();
                 self.last_sent_payload = None;
             }
-            last_tick = now;
+            last_wall_time = now_wall;
 
             // Check timed pause expiration
             if let Some(Some(until)) = self.paused_until {

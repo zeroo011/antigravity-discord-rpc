@@ -317,3 +317,76 @@ fn test_local_ipc_tcp_roundtrip() {
     let resp = handle.join().unwrap().unwrap();
     assert!(matches!(resp, IpcResponse::Ok { .. }));
 }
+
+#[test]
+fn test_tool_summary_secret_redaction_and_token_flag() {
+    // Regression: toolSummary previously bypassed secret redaction in detailed mode
+    let summary_with_secret = "SSH to root@10.0.0.5 with token ghp_secret123456";
+    let sanitized = sanitize_command("echo hi", summary_with_secret).unwrap();
+    assert!(!sanitized.contains("10.0.0.5"));
+    assert!(!sanitized.contains("ghp_secret123456"));
+    assert!(sanitized.contains("[host]"));
+    assert!(sanitized.contains("[redacted]"));
+
+    // Regression: space-separated `Authorization: token <opaque>`
+    let cmd = "curl -H 'Authorization: token my_opaque_secret_value' https://api.example.com";
+    let out = sanitize_command(cmd, "").unwrap();
+    assert!(!out.contains("my_opaque_secret_value"));
+}
+
+#[test]
+fn test_ignore_paths_directory_prefix_precision() {
+    let patterns = vec!["/home/vlad/work".to_string()];
+    assert!(is_ignored_path("/home/vlad/work/app.rs", &patterns));
+    assert!(is_ignored_path("/home/vlad/work/sub/file.ts", &patterns));
+    // Must NOT falsely match a sibling directory with a shared prefix
+    assert!(!is_ignored_path("/home/vlad/workshop/app.rs", &patterns));
+}
+
+#[test]
+fn test_detailed_mode_fallback_when_filename_missing() {
+    let mut cfg = Config::default();
+    cfg.privacy.level = PrivacyLevel::Detailed;
+    cfg.behavior.language = Language::En;
+
+    let ev = HookEvent {
+        kind: ActivityKind::Editing,
+        filename: None,
+        command_summary: None,
+        tool_name: Some("edit_file".to_string()),
+        subagent_role: None,
+        model: None,
+        sensitive_context: false,
+    };
+    let rendered = render_status(&ev, &cfg);
+    assert_eq!(rendered.state, "Editing code");
+    assert_eq!(rendered.details.as_deref(), Some("Writing code"));
+}
+
+#[test]
+fn test_stalled_ipc_client_does_not_block_server() {
+    let port: u16 = 49185;
+    let (_server, rx) = LocalIpcServer::start_tcp_only(port).unwrap();
+
+    // Connect a stalled client that sends nothing and stays open
+    let _stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+    // Wait slightly longer than CLIENT_IO_TIMEOUT (500ms) and ensure next request still succeeds
+    std::thread::sleep(Duration::from_millis(650));
+
+    let ev = HookEvent {
+        kind: ActivityKind::Research,
+        filename: None,
+        command_summary: None,
+        tool_name: None,
+        subagent_role: None,
+        model: None,
+        sensitive_context: false,
+    };
+    assert!(send_hook_event_tcp(ev.clone(), port));
+    let incoming = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    match incoming.request {
+        IpcRequest::HookEvent { event } => assert_eq!(event, ev),
+        other => panic!("Expected HookEvent, got {:?}", other),
+    }
+}

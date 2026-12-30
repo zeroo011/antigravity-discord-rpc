@@ -49,13 +49,13 @@ fi
 
 installed=false
 
-# 1. If running inside a local source checkout with Cargo, prefer building local code when --source is passed
+# 1. If running inside a local source checkout with Cargo, prefer building local code when --from-source is passed
 if [ "${1:-}" = "--from-source" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
     shift
     echo "Building from local source ($SCRIPT_DIR)..."
     (cd "$SCRIPT_DIR" && cargo build --release)
-    cp "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-    chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+    # Use `install` instead of `cp` to atomically replace a running binary (avoids ETXTBSY)
+    install -m 755 "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
     installed=true
 fi
 
@@ -91,7 +91,10 @@ if [ "$installed" = false ]; then
         install -m 755 "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
     else
         echo "Installing from GitHub repository via cargo..."
-        cargo install --git "https://github.com/${REPO}.git" --locked --force --root "${HOME}/.local"
+        CARGO_TMP_ROOT="$(mktemp -d)"
+        cargo install --git "https://github.com/${REPO}.git" --locked --force --root "$CARGO_TMP_ROOT"
+        install -m 755 "${CARGO_TMP_ROOT}/bin/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+        rm -rf "$CARGO_TMP_ROOT"
     fi
     installed=true
 fi

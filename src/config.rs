@@ -275,11 +275,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// Loads effective runtime configuration (config.toml + environment variable overrides).
     pub fn load() -> Self {
-        let path = config_path();
-        let mut cfg = Self::load_from_path(&path).unwrap_or_default();
+        let mut cfg = Self::load_file_or_default();
         cfg.apply_env_overrides();
         cfg
+    }
+
+    /// Loads config.toml directly without applying temporary environment variable overrides.
+    /// Use this for read-modify-write config edits so env vars aren't persisted to disk.
+    pub fn load_file_or_default() -> Self {
+        let path = config_path();
+        Self::load_from_path(&path).unwrap_or_default()
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {

@@ -200,10 +200,24 @@ impl DiscordIpcClient {
     }
 
     pub fn set_activity(&mut self, activity: Option<&Value>) -> Result<(), String> {
-        if !self.is_connected() {
+        let was_connected = self.is_connected();
+        if !was_connected {
             self.connect()?;
         }
 
+        match self.send_set_activity_once(activity) {
+            Ok(()) => Ok(()),
+            Err(first_err) if was_connected => {
+                // Socket may have gone stale after a Discord restart; retry once immediately.
+                self.close();
+                self.connect()?;
+                self.send_set_activity_once(activity).map_err(|_| first_err)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn send_set_activity_once(&mut self, activity: Option<&Value>) -> Result<(), String> {
         let payload = json!({
             "cmd": "SET_ACTIVITY",
             "args": {

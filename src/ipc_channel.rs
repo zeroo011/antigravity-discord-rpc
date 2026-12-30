@@ -1,11 +1,14 @@
 use crate::config::PrivacyLevel;
 use crate::privacy::HookEvent;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
+
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -187,6 +190,8 @@ impl LocalIpcServer {
                         .name("ipc-unix".to_string())
                         .spawn(move || {
                             for stream in listener.incoming().flatten() {
+                                let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+                                let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
                                 handle_stream(stream, &tx_unix);
                             }
                         })
@@ -209,6 +214,8 @@ impl LocalIpcServer {
                     .name("ipc-tcp".to_string())
                     .spawn(move || {
                         for stream in listener.incoming().flatten() {
+                            let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+                            let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
                             handle_stream(stream, &tx_tcp);
                         }
                     })
@@ -251,11 +258,11 @@ impl Drop for LocalIpcServer {
 
 fn handle_stream<S>(mut stream: S, tx: &Sender<IncomingRequest>)
 where
-    S: std::io::Read + std::io::Write,
+    S: Read + Write,
 {
     let mut line = String::new();
     {
-        let mut reader = BufReader::new(&mut stream);
+        let mut reader = BufReader::new((&mut stream).take(MAX_IPC_LINE_BYTES));
         if reader.read_line(&mut line).is_err() {
             return;
         }

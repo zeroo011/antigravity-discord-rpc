@@ -245,7 +245,7 @@ fn install_systemd_service(bin_path: &str) -> Result<String, String> {
     match reload {
         Ok(s) if s.success() => {
             let enable = Command::new("systemctl")
-                .args(["--user", "enable", "--now", "antigravity-rpc.service"])
+                .args(["--user", "enable", "antigravity-rpc.service"])
                 .status();
             let restart = Command::new("systemctl")
                 .args(["--user", "restart", "antigravity-rpc.service"])
@@ -295,12 +295,27 @@ fn launchd_plist_path() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
 fn install_launchd_service(bin_path: &str) -> Result<String, String> {
     let plist_path = launchd_plist_path();
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create LaunchAgents dir: {}", e))?;
     }
+
+    let log_dir = home_dir().join("Library").join("Logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_file = xml_escape(&log_dir.join("antigravity-rpc.log").to_string_lossy());
+    let escaped_bin = xml_escape(bin_path);
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -311,17 +326,22 @@ fn install_launchd_service(bin_path: &str) -> Result<String, String> {
     <string>com.zeroo011.antigravity-rpc</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{}</string>
+        <string>{bin}</string>
         <string>daemon</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
 </dict>
 </plist>
 "#,
-        bin_path
+        bin = escaped_bin,
+        log = log_file
     );
 
     fs::write(&plist_path, plist)
@@ -368,6 +388,12 @@ fn spawn_windows_detached(bin_path: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn install_windows_autostart(bin_path: &str) -> Result<String, String> {
+    // Gracefully stop any already-running instance before launching the updated daemon
+    let cfg = Config::load();
+    if send_control(&IpcRequest::Shutdown, cfg.behavior.ipc_port).is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
     let cmd_value = format!("\"{}\" daemon", bin_path);
     let status = Command::new("reg")
         .args([
@@ -384,7 +410,7 @@ fn install_windows_autostart(bin_path: &str) -> Result<String, String> {
         .status()
         .map_err(|e| format!("Failed to register Windows autostart: {}", e))?;
 
-    let _ = spawn_windows_detached(bin_path);
+    spawn_windows_detached(bin_path)?;
     if status.success() {
         Ok("Registered Windows autostart (HKCU\\...\\Run) and started daemon".to_string())
     } else {

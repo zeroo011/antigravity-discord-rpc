@@ -123,8 +123,13 @@ pub fn is_ignored_path(filepath: &str, ignore_patterns: &[String]) -> bool {
         }
 
         if pat.contains('/') {
+            let trimmed_pat = pat.trim_end_matches('/');
             if glob_match(&pat, &normalized_path)
-                || glob_match(&format!("*{}*", pat), &normalized_path)
+                || normalized_path == trimmed_pat
+                || normalized_path.starts_with(&format!("{}/", trimmed_pat))
+                || (!pat.starts_with('/')
+                    && (normalized_path.contains(&format!("/{}/", trimmed_pat))
+                        || normalized_path.ends_with(&format!("/{}", trimmed_pat))))
             {
                 return true;
             }
@@ -166,11 +171,12 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Redacts sensitive tokens, passwords, URLs with credentials, and SSH targets from shell commands.
+/// Redacts sensitive tokens, passwords, URLs with credentials, and SSH targets from shell commands
+/// and tool summaries.
 pub fn sanitize_command(cmd: &str, summary: &str) -> Option<String> {
     let summary_trimmed = summary.trim();
     if !summary_trimmed.is_empty() {
-        return Some(truncate_chars(summary_trimmed, 48));
+        return redact_sensitive_text(summary_trimmed, 48);
     }
 
     let first_line = cmd.trim().lines().next().unwrap_or("").trim();
@@ -178,6 +184,10 @@ pub fn sanitize_command(cmd: &str, summary: &str) -> Option<String> {
         return None;
     }
 
+    redact_sensitive_text(first_line, 48)
+}
+
+fn redact_sensitive_text(input: &str, max_chars: usize) -> Option<String> {
     const SENSITIVE_KEYS: &[&str] = &[
         "token",
         "key",
@@ -220,9 +230,13 @@ pub fn sanitize_command(cmd: &str, summary: &str) -> Option<String> {
         "--user",
         "bearer",
         "basic",
+        "token",
+        "apikey",
+        "secret",
+        "password",
     ];
 
-    let words: Vec<&str> = first_line.split_whitespace().collect();
+    let words: Vec<&str> = input.split_whitespace().collect();
     if words.is_empty() {
         return None;
     }
@@ -231,7 +245,7 @@ pub fn sanitize_command(cmd: &str, summary: &str) -> Option<String> {
     let mut redact_next = false;
 
     for w in words {
-        let stripped = w.trim_matches(|c| c == '"' || c == '\'');
+        let stripped = w.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
         let lower = stripped.to_lowercase();
 
         if redact_next {
@@ -250,9 +264,11 @@ pub fn sanitize_command(cmd: &str, summary: &str) -> Option<String> {
         if (lower.starts_with("http://")
             || lower.starts_with("https://")
             || lower.starts_with("postgres://")
+            || lower.starts_with("postgresql://")
             || lower.starts_with("mysql://")
             || lower.starts_with("redis://")
-            || lower.starts_with("mongodb://"))
+            || lower.starts_with("mongodb://")
+            || lower.starts_with("mongodb+srv://"))
             && stripped.contains('@')
         {
             out.push("[redacted-url]".to_string());
@@ -286,7 +302,7 @@ pub fn sanitize_command(cmd: &str, summary: &str) -> Option<String> {
     }
 
     let joined = out.join(" ");
-    Some(truncate_chars(&joined, 48))
+    Some(truncate_chars(&joined, max_chars))
 }
 
 /// Strips details from a `HookEvent` according to privacy policy before sending over IPC.
@@ -407,11 +423,13 @@ pub fn render_status(event: &HookEvent, cfg: &Config) -> RenderedStatus {
                     Language::En => format!("File: {}", truncate_chars(f, 48)),
                 })
             } else {
-                texts.editing_details.clone().or_else(|| match lang {
-                    Language::Ru => Some("Вносит изменения".to_string()),
-                    Language::En => Some("Writing code".to_string()),
-                })
-            };
+                None
+            }
+            .or_else(|| texts.editing_details.clone())
+            .or_else(|| match lang {
+                Language::Ru => Some("Вносит изменения".to_string()),
+                Language::En => Some("Writing code".to_string()),
+            });
             (s, d, icons.coding.clone())
         }
         ActivityKind::Reading => {
@@ -425,11 +443,13 @@ pub fn render_status(event: &HookEvent, cfg: &Config) -> RenderedStatus {
                     Language::En => format!("File: {}", truncate_chars(f, 48)),
                 })
             } else {
-                texts.reading_details.clone().or_else(|| match lang {
-                    Language::Ru => Some("Изучает код".to_string()),
-                    Language::En => Some("Reading source files".to_string()),
-                })
-            };
+                None
+            }
+            .or_else(|| texts.reading_details.clone())
+            .or_else(|| match lang {
+                Language::Ru => Some("Изучает код".to_string()),
+                Language::En => Some("Reading source files".to_string()),
+            });
             (s, d, icons.coding.clone())
         }
         ActivityKind::Terminal => {
@@ -440,11 +460,13 @@ pub fn render_status(event: &HookEvent, cfg: &Config) -> RenderedStatus {
             let d = if allow_details && eff.show_command_summary {
                 event.command_summary.clone()
             } else {
-                texts.terminal_details.clone().or_else(|| match lang {
-                    Language::Ru => Some("Выполняет задачу в терминале".to_string()),
-                    Language::En => Some("Executing in terminal".to_string()),
-                })
-            };
+                None
+            }
+            .or_else(|| texts.terminal_details.clone())
+            .or_else(|| match lang {
+                Language::Ru => Some("Выполняет задачу в терминале".to_string()),
+                Language::En => Some("Executing in terminal".to_string()),
+            });
             (s, d, icons.terminal.clone())
         }
         ActivityKind::Research => {
@@ -480,11 +502,13 @@ pub fn render_status(event: &HookEvent, cfg: &Config) -> RenderedStatus {
                     Language::En => format!("Role: {}", truncate_chars(r, 40)),
                 })
             } else {
-                texts.subagent_details.clone().or_else(|| match lang {
-                    Language::Ru => Some("Параллельная работа".to_string()),
-                    Language::En => Some("Multi-agent task".to_string()),
-                })
-            };
+                None
+            }
+            .or_else(|| texts.subagent_details.clone())
+            .or_else(|| match lang {
+                Language::Ru => Some("Параллельная работа".to_string()),
+                Language::En => Some("Multi-agent task".to_string()),
+            });
             (s, d, icons.thinking.clone())
         }
         ActivityKind::Idle => {
