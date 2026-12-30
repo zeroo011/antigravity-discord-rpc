@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.4] - 2026-12-30
+
+### Security & Privacy
+- **Local IPC Authentication & Isolation**: Removed the unauthenticated `127.0.0.1` TCP listener on Unix (using only a `0600` Unix socket inside a verified `0700` user-owned directory, never world-writable `/tmp`); added per-user shared-token authentication for Windows localhost TCP IPC; added defense-in-depth privacy stripping inside the daemon.
+- **Secret Redaction Overhaul**: Switched `redact_sensitive_text` to a quote-aware shell tokenizer; fixed `X-API-Key: secret` / `Password: value` leaks (`:`/`=` triggers next-token redaction); added attached short flags (`-pSecret`, `-uUser:Pass`, `-aPass`, `-bCookie`), `--passphrase`, generic `scheme://user:pass@host` URLs (including inside `DATABASE_URL=...`), JWT (`eyJ...`) detection, embedded secret prefixes, and `scp user@host:/path`.
+- **Path Privacy Overhaul**: Expanded `~/` and `$HOME/` on both pattern and target paths; lexically normalized `.`/`..`; checked all path & `Cwd` arguments (including `run_command` `Cwd` and fallback/MCP tools); handled glued shell operators (`cat<.env`, `.env|head`, `-v /app/.env:/cfg`, `@.env`), relative globs (`work/*`), and segment matching (`.ssh`, `secrets/app.rs`); enforced `Strict` mode overriding `show_model` even on `Idle`; failed closed to `Strict` in hooks if `config.toml` has a syntax error.
+- **Atomic Exclusive Temp Files**: Hardened `atomic_write` with unique `create_new(true)` (`O_EXCL`) temp files and `0600` permissions on `config.toml`.
+- **Streaming Hook Deserialization**: Hook stdin now streams via a lightweight typed `serde::Deserialize` struct so multi-megabyte `write_file` contents are skipped in O(1) memory without truncation.
+
+### Fixed (Daemon, Protocol & Cross-Platform)
+- **Discord RPC Error Storm**: Separated `DiscordIpcError::RpcRejected` from `Transport` errors so a rejected payload never triggers a 4x/sec reconnect loop.
+- **Graceful `SIGTERM` / `SIGHUP`**: Enabled `ctrlc` `termination` feature so `systemd` and `launchd` stops run graceful `clear_presence()` and socket cleanup.
+- **Discord IPC Protocol**: Enforced UTF-8 byte + UTF-16 code unit limits (32B button labels, 128B text fields, 256B image keys), omitted `"activity"` key on clear, matched `SET_ACTIVITY` response `nonce`, required `DISPATCH`/`READY` on handshake, and added non-blocking `poll_connection()` to detect Discord restarts even while `Idle` or in `Strict` mode.
+- **Daemon State Machine**: Properly tracked `presence_active` for `clear_on_antigravity_exit = false`, sent IPC control replies before blocking Discord I/O, joined `LocalIpcServer` threads on drop before `clear_presence()`, preserved `--client-id` across reloads, ignored tiny backward NTP steps, and reset stale pre-pause/pre-sleep activity to `Idle`.
+- **Static Linux Releases**: Switched Linux release targets to static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (fixes `GLIBC_2.39` incompatibility on Ubuntu 22.04 / Debian 12 / RHEL 9 / Alpine), locked Cargo builds in CI/Release, and fixed `workflow_dispatch` tag checkout.
+- **Windows**: Encoded `launch-daemon.vbs` as UTF-16 LE with BOM and launched via `wscript.exe //B //Nologo` (fixes Cyrillic/Unicode usernames & login popups); hardened `install.ps1` (scoped `& { ... }` for `irm | iex`, `REG_EXPAND_SZ` `Path` preservation, `$LASTEXITCODE` checks, `$PSScriptRoot` verification).
+- **macOS**: Fixed `launchctl` lifecycle (`enable` + `bootout` + retry `bootstrap`, dropped destructive `unload -w`), switched process monitoring to `ps -Ao pid=,comm=`, and used `SuccessfulExit=false` `KeepAlive` (plus `Restart=on-failure` on systemd).
+- **Linux**: Scoped self-process exclusion to executable identity only (opening this repo in Antigravity no longer hides Antigravity), stripped ` (deleted)` exe suffixes, added `node`/`electron*` and standard install paths, honored `$XDG_CONFIG_HOME` in systemd unit path, and fixed `install.sh` `--from-source` arg parsing + atomic binary swap.
+- **CLI Safety**: Strict config loading on mutating commands (never wipes corrupt `config.toml`), hardened `parse_duration_secs`, added `uninstall --hooks-path`, `config set small-icon.*` / `texts.*`, and improved `doctor` + `app-setup`.
+
 ## [2.0.3] - 2026-12-30
 
 ### Fixed

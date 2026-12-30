@@ -143,13 +143,13 @@ antigravity-rpc config set large-text "Google Antigravity"
 ```text
 Google Antigravity (Hooks: SessionStart / PreInvocation / PreToolUse / Stop)
           │
-          ▼ (~1–2 мс, быстрый путь на Rust)
+          ▼ (~1–2 мс, быстрый путь на Rust, потоковый JSON)
 antigravity-rpc hook   ──► фильтрация служебных тулов + приватность
           │
-          ▼ Local IPC (Unix Socket 0600 / 127.0.0.1:39184)
+          ▼ Local IPC (приватный Unix Socket 0700/0600 на Linux/macOS; токен-TCP на Windows)
 antigravity-rpc daemon ──► дебаунс, дедупликация, hot-reload config.toml, мониторинг процесса
           │
-          ▼ Discord IPC (native / Flatpak / Snap / Vesktop / Windows Named Pipe)
+          ▼ Discord IPC (native / Flatpak / Snap / Vesktop / Equibop / Legcord / Named Pipe)
 Discord Desktop
 ```
 

@@ -26,8 +26,21 @@ pub fn current_exe_str() -> Result<String, String> {
     Ok(exe.to_string_lossy().to_string())
 }
 
+fn quote_hook_bin(bin_path: &str) -> String {
+    #[cfg(unix)]
+    {
+        // Single-quoting prevents shell expansion of $, `, \, and " on POSIX shells.
+        format!("'{}'", bin_path.replace('\'', "'\\''"))
+    }
+    #[cfg(not(unix))]
+    {
+        format!("\"{}\"", bin_path)
+    }
+}
+
 pub fn build_hook_entry(bin_path: &str) -> Value {
-    let make_cmd = |event: &str| format!("\"{}\" hook --event {}", bin_path, event);
+    let quoted_bin = quote_hook_bin(bin_path);
+    let make_cmd = |event: &str| format!("{} hook --event {}", quoted_bin, event);
 
     json!({
         "enabled": true,
@@ -94,7 +107,7 @@ pub fn install_hooks(target: &Path, bin_path: &str) -> Result<(), String> {
     root.insert(HOOK_KEY.to_string(), build_hook_entry(bin_path));
     let pretty = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| format!("Failed to serialize hooks.json: {}", e))?;
-    atomic_write(target, &format!("{}\n", pretty))
+    atomic_write(target, &format!("{}\n", pretty), false)
 }
 
 pub fn uninstall_hooks(target: &Path) -> Result<bool, String> {
@@ -110,7 +123,7 @@ pub fn uninstall_hooks(target: &Path) -> Result<bool, String> {
     if removed {
         let pretty = serde_json::to_string_pretty(&Value::Object(root))
             .map_err(|e| format!("Failed to serialize hooks.json: {}", e))?;
-        atomic_write(target, &format!("{}\n", pretty))?;
+        atomic_write(target, &format!("{}\n", pretty), false)?;
     }
     Ok(removed)
 }
@@ -167,49 +180,66 @@ pub fn uninstall_service() -> Result<String, String> {
 pub fn restart_service() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
-        let status = Command::new("systemctl")
-            .args(["--user", "restart", "antigravity-rpc.service"])
-            .status()
-            .map_err(|e| format!("Failed to run systemctl: {}", e))?;
-        if status.success() {
-            Ok("Restarted systemd user service (antigravity-rpc.service)".to_string())
-        } else {
-            Err("systemctl --user restart antigravity-rpc.service failed".to_string())
+        if Path::new("/run/systemd/system").exists() && systemd_service_path().exists() {
+            let status = Command::new("systemctl")
+                .args(["--user", "restart", "antigravity-rpc.service"])
+                .status()
+                .map_err(|e| format!("Failed to run systemctl: {}", e))?;
+            if status.success() {
+                return Ok("Restarted systemd user service (antigravity-rpc.service)".to_string());
+            }
+            return Err("systemctl --user restart antigravity-rpc.service failed".to_string());
         }
+        // Fallback for non-systemd Linux or --no-service installs
+        let bin = current_exe_str()?;
+        Command::new(&bin)
+            .args(["daemon", "--replace"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn background daemon: {}", e))?;
+        Ok("Restarted background daemon (systemd unit not active)".to_string())
     }
     #[cfg(target_os = "macos")]
     {
         let plist = launchd_plist_path();
         if let Some(uid) = crate::config::current_uid() {
-            let service_target = format!("gui/{}/com.zeroo011.antigravity-rpc", uid);
+            let domain = format!("gui/{}", uid);
+            let service_target = format!("{}/com.zeroo011.antigravity-rpc", domain);
+            let _ = Command::new("launchctl")
+                .args(["enable", &service_target])
+                .status();
             let status = Command::new("launchctl")
                 .args(["kickstart", "-k", &service_target])
                 .status();
             if status.map(|s| s.success()).unwrap_or(false) {
                 return Ok("Restarted macOS LaunchAgent via launchctl kickstart".to_string());
             }
-            let domain = format!("gui/{}", uid);
             let _ = Command::new("launchctl")
-                .args(["bootout", &domain, &plist.to_string_lossy()])
+                .args(["bootout", &service_target])
                 .status();
-            let boot = Command::new("launchctl")
-                .args(["bootstrap", &domain, &plist.to_string_lossy()])
-                .status();
-            if boot.map(|s| s.success()).unwrap_or(false) {
-                return Ok("Reloaded macOS LaunchAgent".to_string());
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let boot = Command::new("launchctl")
+                    .args(["bootstrap", &domain, &plist.to_string_lossy()])
+                    .status();
+                if boot.map(|s| s.success()).unwrap_or(false) {
+                    return Ok("Reloaded macOS LaunchAgent".to_string());
+                }
             }
         }
         let _ = Command::new("launchctl")
             .args(["unload", &plist.to_string_lossy()])
             .status();
         let status = Command::new("launchctl")
-            .args(["load", "-w", &plist.to_string_lossy()])
+            .args(["load", &plist.to_string_lossy()])
             .status()
             .map_err(|e| format!("Failed to run launchctl: {}", e))?;
         if status.success() {
             Ok("Reloaded macOS LaunchAgent".to_string())
         } else {
-            Err("launchctl load failed".to_string())
+            Err("launchctl failed to reload LaunchAgent".to_string())
         }
     }
     #[cfg(target_os = "windows")]
@@ -229,11 +259,22 @@ pub fn restart_service() -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 fn systemd_service_path() -> PathBuf {
-    home_dir()
-        .join(".config")
-        .join("systemd")
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"));
+    base.join("systemd")
         .join("user")
         .join("antigravity-rpc.service")
+}
+
+#[cfg(target_os = "linux")]
+fn escape_systemd_exec_arg(arg: &str) -> String {
+    arg.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "$$")
+        .replace('%', "%%")
 }
 
 #[cfg(target_os = "linux")]
@@ -246,13 +287,7 @@ fn install_systemd_service(bin_path: &str) -> Result<String, String> {
     }
 
     let service_path = systemd_service_path();
-    if let Some(parent) = service_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create systemd user dir: {}", e))?;
-    }
-
-    // Escape `%` specifiers for systemd unit files
-    let escaped_bin = bin_path.replace('%', "%%");
+    let escaped_bin = escape_systemd_exec_arg(bin_path);
     let unit = format!(
         "[Unit]\n\
          Description=Antigravity Discord Rich Presence Daemon\n\
@@ -261,7 +296,7 @@ fn install_systemd_service(bin_path: &str) -> Result<String, String> {
          [Service]\n\
          Type=simple\n\
          ExecStart=\"{}\" daemon --replace\n\
-         Restart=always\n\
+         Restart=on-failure\n\
          RestartSec=5\n\
          \n\
          [Install]\n\
@@ -269,8 +304,7 @@ fn install_systemd_service(bin_path: &str) -> Result<String, String> {
         escaped_bin
     );
 
-    fs::write(&service_path, unit)
-        .map_err(|e| format!("Failed to write {:?}: {}", service_path, e))?;
+    atomic_write(&service_path, &unit, false)?;
 
     let reload = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -307,17 +341,27 @@ fn install_systemd_service(bin_path: &str) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 fn uninstall_systemd_service() -> Result<String, String> {
-    let _ = Command::new("systemctl")
-        .args(["--user", "disable", "--now", "antigravity-rpc.service"])
-        .status();
+    let cfg = Config::load();
+    let _ = send_control(&IpcRequest::Shutdown, cfg.behavior.ipc_port);
+
     let path = systemd_service_path();
-    if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("Failed to remove {:?}: {}", path, e))?;
+    let had_unit = path.exists();
+    if Path::new("/run/systemd/system").exists() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", "antigravity-rpc.service"])
+            .status();
     }
-    let _ = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status();
-    Ok("Removed systemd user service (antigravity-rpc.service)".to_string())
+    if had_unit {
+        fs::remove_file(&path).map_err(|e| format!("Failed to remove {:?}: {}", path, e))?;
+        if Path::new("/run/systemd/system").exists() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+        }
+        Ok("Stopped daemon and removed systemd user service (antigravity-rpc.service)".to_string())
+    } else {
+        Ok("Stopped daemon (no systemd user unit file was present)".to_string())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -341,16 +385,12 @@ fn xml_escape(input: &str) -> String {
 #[cfg(target_os = "macos")]
 fn install_launchd_service(bin_path: &str) -> Result<String, String> {
     let plist_path = launchd_plist_path();
-    if let Some(parent) = plist_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create LaunchAgents dir: {}", e))?;
-    }
-
     let log_dir = home_dir().join("Library").join("Logs");
     let _ = fs::create_dir_all(&log_dir);
     let log_file = xml_escape(&log_dir.join("antigravity-rpc.log").to_string_lossy());
     let escaped_bin = xml_escape(bin_path);
 
+    // KeepAlive only on non-zero exit so `antigravity-rpc stop` stays stopped!
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -367,7 +407,10 @@ fn install_launchd_service(bin_path: &str) -> Result<String, String> {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
@@ -379,54 +422,85 @@ fn install_launchd_service(bin_path: &str) -> Result<String, String> {
         log = log_file
     );
 
-    fs::write(&plist_path, plist)
-        .map_err(|e| format!("Failed to write LaunchAgent plist: {}", e))?;
+    atomic_write(&plist_path, &plist, false)?;
 
     let plist_str = plist_path.to_string_lossy().to_string();
     let mut loaded = false;
     if let Some(uid) = crate::config::current_uid() {
         let domain = format!("gui/{}", uid);
+        let service_target = format!("{}/com.zeroo011.antigravity-rpc", domain);
+        // Ensure service is not disabled from a previous legacy `unload -w`
         let _ = Command::new("launchctl")
-            .args(["bootout", &domain, &plist_str])
+            .args(["enable", &service_target])
             .status();
-        let boot = Command::new("launchctl")
-            .args(["bootstrap", &domain, &plist_str])
+        let _ = Command::new("launchctl")
+            .args(["bootout", &service_target])
             .status();
-        loaded = boot.map(|s| s.success()).unwrap_or(false);
+        // Retry bootstrap briefly while launchd finishes async bootout teardown
+        for attempt in 0..10 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            let boot = Command::new("launchctl")
+                .args(["bootstrap", &domain, &plist_str])
+                .status();
+            if boot.map(|s| s.success()).unwrap_or(false) {
+                loaded = true;
+                break;
+            }
+        }
     }
 
     if !loaded {
         let _ = Command::new("launchctl")
             .args(["unload", &plist_str])
             .status();
-        let _ = Command::new("launchctl")
-            .args(["load", "-w", &plist_str])
+        let legacy = Command::new("launchctl")
+            .args(["load", &plist_str])
             .status();
+        loaded = legacy.map(|s| s.success()).unwrap_or(false);
     }
 
-    Ok(format!(
-        "Installed and loaded macOS LaunchAgent: {}",
-        plist_path.display()
-    ))
+    if loaded {
+        Ok(format!(
+            "Installed and loaded macOS LaunchAgent: {}",
+            plist_path.display()
+        ))
+    } else {
+        Ok(format!(
+            "Wrote LaunchAgent plist {}, but launchctl could not load it in this session (try `launchctl bootstrap gui/$(id -u) {}`).",
+            plist_path.display(),
+            plist_path.display()
+        ))
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn uninstall_launchd_service() -> Result<String, String> {
+    let cfg = Config::load();
+    let _ = send_control(&IpcRequest::Shutdown, cfg.behavior.ipc_port);
+
     let plist_path = launchd_plist_path();
     let plist_str = plist_path.to_string_lossy().to_string();
+    let mut booted_out = false;
     if let Some(uid) = crate::config::current_uid() {
-        let domain = format!("gui/{}", uid);
+        let service_target = format!("gui/{}/com.zeroo011.antigravity-rpc", uid);
+        booted_out = Command::new("launchctl")
+            .args(["bootout", &service_target])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    if !booted_out && plist_path.exists() {
+        // Never pass `-w` to `unload` — it permanently disables the service label in launchd!
         let _ = Command::new("launchctl")
-            .args(["bootout", &domain, &plist_str])
+            .args(["unload", &plist_str])
             .status();
     }
-    let _ = Command::new("launchctl")
-        .args(["unload", "-w", &plist_str])
-        .status();
     if plist_path.exists() {
         let _ = fs::remove_file(&plist_path);
     }
-    Ok("Removed macOS LaunchAgent".to_string())
+    Ok("Stopped daemon and removed macOS LaunchAgent".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -446,28 +520,38 @@ fn spawn_windows_detached(bin_path: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     Command::new(bin_path)
         .args(["daemon", "--replace"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("Failed to start daemon in background: {}", e))?;
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
+fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(target_os = "windows")]
 fn install_windows_autostart(bin_path: &str) -> Result<String, String> {
-    // Gracefully stop any already-running instance before launching the updated daemon
     let cfg = Config::load();
     if send_control(&IpcRequest::Shutdown, cfg.behavior.ipc_port).is_ok() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
-    // Use a silent VBScript launcher with wscript.exe so Windows login never flashes a console window.
+    // Write UTF-16 LE with BOM so wscript.exe handles Cyrillic/Unicode Windows profile paths cleanly.
     let vbs_path = windows_vbs_launcher_path();
     if let Some(parent) = vbs_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -477,14 +561,16 @@ fn install_windows_autostart(bin_path: &str) -> Result<String, String> {
         "CreateObject(\"WScript.Shell\").Run \"\"\"{}\"\" daemon --replace\", 0, False\r\n",
         escaped_vbs_bin
     );
-    fs::write(&vbs_path, vbs_content).map_err(|e| {
+    let vbs_bytes = encode_utf16_le_with_bom(&vbs_content);
+    fs::write(&vbs_path, vbs_bytes).map_err(|e| {
         format!(
             "Failed to write Windows silent launcher {:?}: {}",
             vbs_path, e
         )
     })?;
 
-    let cmd_value = format!("wscript.exe \"{}\"", vbs_path.display());
+    // //B //Nologo ensures batch mode (never pops up a modal WSH dialog on login).
+    let cmd_value = format!("wscript.exe //B //Nologo \"{}\"", vbs_path.display());
     let status = Command::new("reg")
         .args([
             "add",
@@ -532,32 +618,42 @@ fn uninstall_windows_autostart() -> Result<String, String> {
 }
 
 pub fn print_doctor() {
-    let cfg = Config::load();
     let cfg_path = config_path();
-    let hooks_path = default_hooks_path(true);
+    let config_status = if !cfg_path.exists() {
+        "using defaults — run `antigravity-rpc config init` to create".to_string()
+    } else {
+        match Config::load_from_path(&cfg_path) {
+            Ok(_) => "exists (valid TOML)".to_string(),
+            Err(e) => format!("INVALID TOML: {}", e),
+        }
+    };
+
+    let cfg = Config::load();
+    let global_hooks = default_hooks_path(true);
+    let workspace_hooks = default_hooks_path(false);
     let exe = current_exe_str().unwrap_or_else(|_| "<unknown>".to_string());
 
     println!("=== Antigravity Discord RPC Doctor ===");
     println!("Version:      {}", env!("CARGO_PKG_VERSION"));
     println!("Binary:       {}", exe);
-    println!(
-        "Config file:  {} ({})",
-        cfg_path.display(),
-        if cfg_path.exists() {
-            "exists"
-        } else {
-            "using defaults — run `antigravity-rpc config init` to create"
-        }
-    );
-    println!(
-        "Hooks file:   {} ({})",
-        hooks_path.display(),
-        if is_hooks_installed(&hooks_path) {
-            "installed"
-        } else {
-            "NOT installed — run `antigravity-rpc install`"
-        }
-    );
+    println!("Config file:  {} ({})", cfg_path.display(), config_status);
+
+    let global_ok = is_hooks_installed(&global_hooks);
+    let workspace_ok = workspace_hooks != global_hooks && is_hooks_installed(&workspace_hooks);
+    if global_ok {
+        println!("Hooks file:   {} (installed)", global_hooks.display());
+    } else if workspace_ok {
+        println!(
+            "Hooks file:   {} (installed in workspace)",
+            workspace_hooks.display()
+        );
+    } else {
+        println!(
+            "Hooks file:   {} (NOT installed — run `antigravity-rpc install`)",
+            global_hooks.display()
+        );
+    }
+
     println!("Privacy mode: {}", cfg.privacy.level);
     println!("Language:     {}", cfg.behavior.language);
     println!("Timer mode:   {}", cfg.behavior.timer_mode);
@@ -573,9 +669,9 @@ pub fn print_doctor() {
 
     let endpoints = DiscordIpcClient::detected_endpoints();
     if endpoints.is_empty() {
-        println!("Discord IPC:  not found (is Discord Desktop running?)");
+        println!("Discord IPC:  not reachable (is Discord Desktop running?)");
     } else {
-        println!("Discord IPC:  found ({})", endpoints.join(", "));
+        println!("Discord IPC:  active ({})", endpoints.join(", "));
     }
 
     println!(
@@ -593,6 +689,12 @@ pub fn print_doctor() {
                 "Daemon:       running (PID {}, uptime {}s, discord_connected={}, state=\"{}\")",
                 data.pid, data.uptime_secs, data.discord_connected, data.current_state
             );
+            if data.privacy_level != cfg.privacy.level || data.client_id != cfg.discord.client_id {
+                println!(
+                    "Live drift:   daemon active privacy={}, client_id={} (differs from disk config)",
+                    data.privacy_level, data.client_id
+                );
+            }
         }
         Ok(_) => println!("Daemon:       reachable"),
         Err(_) => println!(
@@ -624,6 +726,8 @@ To display "Antigravity" with your own logo & status icons:
    - {thinking}       (small icon for vibecoding/thinking)
    - {coding}         (small icon for editing/reading)
    - {terminal}       (small icon for terminal commands)
+   - {research}       (small icon for research/docs)
+   - {browser}        (small icon for browser testing)
    - {idle}           (small icon for idle)
 
    Tip: Discord RPC also supports direct HTTPS image URLs for `large_image`
@@ -640,6 +744,8 @@ To display "Antigravity" with your own logo & status icons:
         thinking = cfg.discord.small_icons.thinking,
         coding = cfg.discord.small_icons.coding,
         terminal = cfg.discord.small_icons.terminal,
+        research = cfg.discord.small_icons.research,
+        browser = cfg.discord.small_icons.browser,
         idle = cfg.discord.small_icons.idle,
     );
 }

@@ -43,19 +43,21 @@ Written in **Rust** as a single ~1.2 MB standalone binary with zero runtime depe
 ### Linux / macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zeroo011/antigravity-discord-rpc/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/zeroo011/antigravity-discord-rpc/main/install.sh | bash -s -- --lang en
 ```
 
-Pass installer flags directly (e.g., English status texts and maximum privacy):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/zeroo011/antigravity-discord-rpc/main/install.sh | bash -s -- --lang en --privacy strict
-```
+*(Omit `--lang en` for Russian defaults, or pass `--privacy strict` for maximum stealth.)*
 
 ### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/zeroo011/antigravity-discord-rpc/main/install.ps1 | iex
+```
+
+Switch status texts to English anytime after install:
+
+```powershell
+antigravity-rpc config set lang en
 ```
 
 ### Build from Source (Cargo)
@@ -143,13 +145,13 @@ See [config.example.toml](config.example.toml) for all configuration options, in
 ```text
 Google Antigravity (Hooks: SessionStart / PreInvocation / PreToolUse / Stop)
           │
-          ▼ (~1–2 ms native Rust fast path)
+          ▼ (~1–2 ms native Rust fast path, streaming JSON)
 antigravity-rpc hook   ──► ignores noisy UI tools + strips sensitive fields
           │
-          ▼ Local IPC (Unix Socket 0600 / 127.0.0.1:39184)
+          ▼ Local IPC (0700/0600 Unix Socket on Linux/macOS; token-auth TCP on Windows)
 antigravity-rpc daemon ──► debounce, dedup, config hot-reload, process monitor
           │
-          ▼ Discord IPC (native / Flatpak / Snap / Vesktop / Windows Named Pipe)
+          ▼ Discord IPC (native / Flatpak / Snap / Vesktop / Equibop / Legcord / Named Pipe)
 Discord Desktop
 ```
 

@@ -72,6 +72,9 @@ enum Commands {
         /// Remove hooks from current project .agents/hooks.json
         #[arg(long)]
         workspace: bool,
+        /// Custom target hooks.json path to remove hooks from
+        #[arg(long)]
+        hooks_path: Option<PathBuf>,
         /// Also delete config.toml
         #[arg(long)]
         purge: bool,
@@ -135,7 +138,7 @@ enum ConfigAction {
         #[arg(long)]
         force: bool,
     },
-    /// Set a configuration key (e.g. client-id, privacy, lang, timer, idle-timeout, show-filename)
+    /// Set a configuration key (e.g. client-id, privacy, lang, timer, idle-timeout, small-icon.idle, texts.thinking_state)
     Set { key: String, value: String },
     /// Add a path/file glob to privacy.ignore_paths (e.g. "~/work/*", "*.secret")
     IgnoreAdd { pattern: String },
@@ -145,6 +148,17 @@ enum ConfigAction {
     ButtonAdd { label: String, url: String },
     /// Remove all Discord RPC buttons
     ButtonClear,
+}
+
+fn validate_client_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(
+            "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_optional_bool(val: &str) -> Result<Option<bool>, String> {
@@ -159,6 +173,14 @@ fn parse_optional_bool(val: &str) -> Result<Option<bool>, String> {
     }
 }
 
+fn parse_optional_text(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.to_lowercase().as_str() {
+        "" | "default" | "none" | "auto" => None,
+        _ => Some(trimmed.to_string()),
+    }
+}
+
 fn parse_bool(val: &str) -> Result<bool, String> {
     match val.trim().to_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -170,33 +192,60 @@ fn parse_bool(val: &str) -> Result<bool, String> {
     }
 }
 
+fn fmt_opt_bool(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "auto (inherit from level)",
+    }
+}
+
+fn effective_ipc_port() -> u16 {
+    Config::load().behavior.ipc_port
+}
+
 fn notify_daemon_reload(port: u16) {
-    if let Ok(IpcResponse::Ok { .. }) = send_control(&IpcRequest::ReloadConfig, port) {
-        println!("Live daemon notified and reloaded.");
+    match send_control(&IpcRequest::ReloadConfig, port) {
+        Ok(IpcResponse::Ok { .. }) => println!("Live daemon notified and reloaded."),
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("Warning: daemon reload error: {}", message)
+        }
+        _ => {}
     }
 }
 
 fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
-    let mut cfg = Config::load_file_or_default();
-    let old_port = cfg.behavior.ipc_port;
+    let mut cfg = Config::load_file_strict()?;
+    let old_effective_port = effective_ipc_port();
     let mut port_changed = false;
 
     match key.trim().to_lowercase().as_str() {
         "client-id" | "client_id" | "discord.client_id" => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
-                return Err(
-                    "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
-                        .to_string(),
-                );
-            }
-            cfg.discord.client_id = trimmed.to_string();
+            cfg.discord.client_id = validate_client_id(value)?;
         }
         "large-image" | "large_image" | "discord.large_image" => {
             cfg.discord.large_image = value.trim().to_string();
         }
         "large-text" | "large_text" | "discord.large_text" => {
             cfg.discord.large_text = value.trim().to_string();
+        }
+        "small-icon.thinking" | "discord.small_icons.thinking" => {
+            cfg.discord.small_icons.thinking = value.trim().to_string();
+        }
+        "small-icon.coding" | "discord.small_icons.coding" => {
+            cfg.discord.small_icons.coding = value.trim().to_string();
+        }
+        "small-icon.terminal" | "discord.small_icons.terminal" => {
+            cfg.discord.small_icons.terminal = value.trim().to_string();
+        }
+        "small-icon.research" | "discord.small_icons.research" => {
+            cfg.discord.small_icons.research = value.trim().to_string();
+        }
+        "small-icon.browser" | "discord.small_icons.browser" => {
+            cfg.discord.small_icons.browser = value.trim().to_string();
+        }
+        "small-icon.idle" | "discord.small_icons.idle" => {
+            cfg.discord.small_icons.idle = value.trim().to_string();
         }
         "privacy" | "privacy.level" => {
             cfg.privacy.level = value.parse::<PrivacyLevel>()?;
@@ -216,31 +265,27 @@ fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
         "show-model" | "show_model" | "privacy.show_model" => {
             cfg.privacy.show_model = parse_optional_bool(value)?;
         }
-        "stealth-state" | "privacy.stealth_state" => {
-            cfg.privacy.stealth_state = if value.trim().is_empty() || value == "default" {
-                None
-            } else {
-                Some(value.to_string())
-            };
+        "stealth-state" | "stealth_state" | "privacy.stealth_state" => {
+            cfg.privacy.stealth_state = parse_optional_text(value);
         }
-        "stealth-details" | "privacy.stealth_details" => {
-            cfg.privacy.stealth_details = if value.trim().is_empty() || value == "default" {
-                None
-            } else {
-                Some(value.to_string())
-            };
+        "stealth-details" | "stealth_details" | "privacy.stealth_details" => {
+            cfg.privacy.stealth_details = parse_optional_text(value);
         }
         "lang" | "language" | "behavior.language" => {
             cfg.behavior.language = value.parse::<Language>()?;
         }
-        "timer" | "timer-mode" | "behavior.timer_mode" => {
+        "timer" | "timer-mode" | "timer_mode" | "behavior.timer_mode" => {
             cfg.behavior.timer_mode = value.parse::<TimerMode>()?;
         }
         "idle-timeout" | "idle_timeout_secs" | "behavior.idle_timeout_secs" => {
-            cfg.behavior.idle_timeout_secs = value
+            let secs = value
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| "idle-timeout must be a positive integer (seconds)".to_string())?;
+            if secs == 0 {
+                return Err("idle-timeout must be a positive integer (>= 1 second)".to_string());
+            }
+            cfg.behavior.idle_timeout_secs = secs;
         }
         "debounce-ms" | "debounce_ms" | "behavior.debounce_ms" => {
             cfg.behavior.debounce_ms = value
@@ -248,10 +293,10 @@ fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "debounce-ms must be an integer (milliseconds)".to_string())?;
         }
-        "clear-on-exit" | "clear_on_antigravity_exit" => {
+        "clear-on-exit" | "clear_on_antigravity_exit" | "behavior.clear_on_antigravity_exit" => {
             cfg.behavior.clear_on_antigravity_exit = parse_bool(value)?;
         }
-        "ipc-port" | "ipc_port" => {
+        "ipc-port" | "ipc_port" | "behavior.ipc_port" => {
             let parsed = value
                 .trim()
                 .parse::<u16>()
@@ -259,15 +304,33 @@ fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
             if parsed == 0 {
                 return Err("ipc-port must be a valid port (1..65535)".to_string());
             }
-            port_changed = parsed != old_port;
+            port_changed = parsed != cfg.behavior.ipc_port;
             cfg.behavior.ipc_port = parsed;
         }
+        // Custom status text overrides
+        "texts.thinking_state" => cfg.texts.thinking_state = parse_optional_text(value),
+        "texts.thinking_details" => cfg.texts.thinking_details = parse_optional_text(value),
+        "texts.editing_state" => cfg.texts.editing_state = parse_optional_text(value),
+        "texts.editing_details" => cfg.texts.editing_details = parse_optional_text(value),
+        "texts.reading_state" => cfg.texts.reading_state = parse_optional_text(value),
+        "texts.reading_details" => cfg.texts.reading_details = parse_optional_text(value),
+        "texts.terminal_state" => cfg.texts.terminal_state = parse_optional_text(value),
+        "texts.terminal_details" => cfg.texts.terminal_details = parse_optional_text(value),
+        "texts.research_state" => cfg.texts.research_state = parse_optional_text(value),
+        "texts.research_details" => cfg.texts.research_details = parse_optional_text(value),
+        "texts.browser_state" => cfg.texts.browser_state = parse_optional_text(value),
+        "texts.browser_details" => cfg.texts.browser_details = parse_optional_text(value),
+        "texts.subagent_state" => cfg.texts.subagent_state = parse_optional_text(value),
+        "texts.subagent_details" => cfg.texts.subagent_details = parse_optional_text(value),
+        "texts.idle_state" => cfg.texts.idle_state = parse_optional_text(value),
+        "texts.idle_details" => cfg.texts.idle_details = parse_optional_text(value),
         other => {
             return Err(format!(
                 "Unknown config key '{}'. Supported keys:\n  \
-                 client-id, large-image, large-text, privacy, show-filename, show-command,\n  \
-                 show-tool, show-subagent, show-model, stealth-state, stealth-details,\n  \
-                 lang, timer, idle-timeout, debounce-ms, clear-on-exit, ipc-port",
+                 client-id, large-image, large-text, small-icon.<thinking|coding|terminal|research|browser|idle>,\n  \
+                 privacy, show-filename, show-command, show-tool, show-subagent, show-model,\n  \
+                 stealth-state, stealth-details, lang, timer, idle-timeout, debounce-ms,\n  \
+                 clear-on-exit, ipc-port, texts.<kind>_<state|details>",
                 other
             ));
         }
@@ -276,24 +339,34 @@ fn handle_config_set(key: &str, value: &str) -> Result<(), String> {
     let saved = cfg.save()?;
     println!("Updated '{}' = '{}' in {}", key, value, saved.display());
     if port_changed {
-        println!("Note: Run `antigravity-rpc restart` for the new ipc-port to take effect.");
+        // Stop daemon on old port cleanly so `antigravity-rpc restart` never creates duplicates on Windows
+        if send_control(&IpcRequest::Shutdown, old_effective_port).is_ok() {
+            println!("Stopped daemon on old port {}. Run `antigravity-rpc restart` (or `install`) to start on the new port.", old_effective_port);
+        } else {
+            println!("Note: Run `antigravity-rpc restart` for the new ipc-port to take effect.");
+        }
     } else {
-        notify_daemon_reload(old_port);
+        notify_daemon_reload(old_effective_port);
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
-    // Ultra-fast path for hook invocations: avoids full clap overhead if invoked as `antigravity-rpc hook --event X`
-    // and maintains compatibility with legacy `--hook --event X` / `--event=X` invocations.
+    // Ultra-fast path for exact hook invocations (avoids full clap overhead).
+    // Strictly validates arity and rejects flag-like values so `--help` and typos fall through to clap.
     let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.len() >= 3 && (raw_args[1] == "hook" || raw_args[1] == "--hook") {
-        if raw_args.len() >= 4 && raw_args[2] == "--event" {
-            run_hook(&raw_args[3]);
-            return ExitCode::SUCCESS;
-        }
+    if raw_args.len() == 4
+        && (raw_args[1] == "hook" || raw_args[1] == "--hook")
+        && raw_args[2] == "--event"
+        && !raw_args[3].is_empty()
+        && !raw_args[3].starts_with('-')
+    {
+        run_hook(&raw_args[3]);
+        return ExitCode::SUCCESS;
+    }
+    if raw_args.len() == 3 && (raw_args[1] == "hook" || raw_args[1] == "--hook") {
         if let Some(ev) = raw_args[2].strip_prefix("--event=") {
-            if !ev.is_empty() {
+            if !ev.is_empty() && !ev.starts_with('-') {
                 run_hook(ev);
                 return ExitCode::SUCCESS;
             }
@@ -313,9 +386,8 @@ fn run_cli() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
         None => {
-            // Default action if run with no arguments: start daemon (preserves v1 ergonomics)
             let cfg = Config::load();
-            let mut daemon = RpcDaemon::new(cfg, false);
+            let mut daemon = RpcDaemon::new(cfg, false, None);
             daemon.run(false)
         }
         Some(Commands::Daemon {
@@ -323,18 +395,12 @@ fn run_cli() -> Result<(), String> {
             debug,
             replace,
         }) => {
-            let mut cfg = Config::load();
-            if let Some(id) = client_id {
-                let trimmed = id.trim();
-                if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(
-                        "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
-                            .to_string(),
-                    );
-                }
-                cfg.discord.client_id = trimmed.to_string();
-            }
-            let mut daemon = RpcDaemon::new(cfg, debug);
+            let cfg = Config::load();
+            let validated_id = match client_id {
+                Some(id) => Some(validate_client_id(&id)?),
+                None => None,
+            };
+            let mut daemon = RpcDaemon::new(cfg, debug, validated_id);
             daemon.run(replace)
         }
         Some(Commands::Hook { event }) => {
@@ -349,7 +415,7 @@ fn run_cli() -> Result<(), String> {
             hooks_path,
             no_service,
         }) => {
-            let mut cfg = Config::load_file_or_default();
+            let mut cfg = Config::load_file_strict()?;
             if let Some(p) = privacy {
                 cfg.privacy.level = p;
             }
@@ -357,14 +423,7 @@ fn run_cli() -> Result<(), String> {
                 cfg.behavior.language = l;
             }
             if let Some(id) = client_id {
-                let trimmed = id.trim();
-                if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(
-                        "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
-                            .to_string(),
-                    );
-                }
-                cfg.discord.client_id = trimmed.to_string();
+                cfg.discord.client_id = validate_client_id(&id)?;
             }
 
             let saved_cfg = cfg.save()?;
@@ -394,11 +453,15 @@ fn run_cli() -> Result<(), String> {
             println!("  antigravity-rpc app-setup         # Set up custom Discord App branding");
             Ok(())
         }
-        Some(Commands::Uninstall { workspace, purge }) => {
+        Some(Commands::Uninstall {
+            workspace,
+            hooks_path,
+            purge,
+        }) => {
             let svc_msg = uninstall_service()?;
             println!("[OK] {}", svc_msg);
 
-            let target_hooks = default_hooks_path(!workspace);
+            let target_hooks = hooks_path.unwrap_or_else(|| default_hooks_path(!workspace));
             match uninstall_hooks(&target_hooks)? {
                 true => println!("[OK] Removed hooks from {}", target_hooks.display()),
                 false => println!("[--] No hooks entry found in {}", target_hooks.display()),
@@ -415,8 +478,8 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         Some(Commands::Status) => {
-            let cfg = Config::load();
-            match send_control(&IpcRequest::GetStatus, cfg.behavior.ipc_port) {
+            let port = effective_ipc_port();
+            match send_control(&IpcRequest::GetStatus, port) {
                 Ok(IpcResponse::Status { data }) => {
                     println!("Antigravity Discord RPC v{}", data.version);
                     println!("  PID:          {}", data.pid);
@@ -473,15 +536,30 @@ fn run_cli() -> Result<(), String> {
             match level {
                 None => {
                     println!("Privacy level:        {}", cfg.privacy.level);
-                    println!("  show_filename:      {:?}", cfg.privacy.show_filename);
                     println!(
-                        "  show_command:       {:?}",
-                        cfg.privacy.show_command_summary
+                        "  show_filename:      {}",
+                        fmt_opt_bool(cfg.privacy.show_filename)
                     );
-                    println!("  show_tool_name:     {:?}", cfg.privacy.show_tool_name);
-                    println!("  show_subagent_role: {:?}", cfg.privacy.show_subagent_role);
-                    println!("  show_model:         {:?}", cfg.privacy.show_model);
+                    println!(
+                        "  show_command:       {}",
+                        fmt_opt_bool(cfg.privacy.show_command_summary)
+                    );
+                    println!(
+                        "  show_tool_name:     {}",
+                        fmt_opt_bool(cfg.privacy.show_tool_name)
+                    );
+                    println!(
+                        "  show_subagent_role: {}",
+                        fmt_opt_bool(cfg.privacy.show_subagent_role)
+                    );
+                    println!(
+                        "  show_model:         {}",
+                        fmt_opt_bool(cfg.privacy.show_model)
+                    );
                     println!("  ignore_paths:       {:?}", cfg.privacy.ignore_paths);
+                    if std::env::var("RPC_PRIVACY").is_ok() {
+                        println!("  (Note: RPC_PRIVACY env var is set in this shell)");
+                    }
                     println!();
                     println!("Available levels:");
                     println!("  strict    — hides everything (neutral status only)");
@@ -502,8 +580,10 @@ fn run_cli() -> Result<(), String> {
                             );
                             Ok(())
                         }
-                        _ => {
-                            let mut disk_cfg = Config::load_file_or_default();
+                        Ok(IpcResponse::Error { message }) => Err(message),
+                        Ok(_) => Err("Unexpected response from daemon".to_string()),
+                        Err(_) => {
+                            let mut disk_cfg = Config::load_file_strict()?;
                             disk_cfg.privacy.level = new_level;
                             let saved = disk_cfg.save()?;
                             println!(
@@ -522,12 +602,11 @@ fn run_cli() -> Result<(), String> {
                 Some(d) => Some(parse_duration_secs(&d)?),
                 None => None,
             };
-            let cfg = Config::load();
             match send_control(
                 &IpcRequest::Pause {
                     duration_secs: secs,
                 },
-                cfg.behavior.ipc_port,
+                effective_ipc_port(),
             )? {
                 IpcResponse::Ok { message } => {
                     println!("{}", message.unwrap_or_else(|| "Paused".to_string()));
@@ -537,20 +616,18 @@ fn run_cli() -> Result<(), String> {
                 _ => Ok(()),
             }
         }
-        Some(Commands::Resume) => {
-            let cfg = Config::load();
-            match send_control(&IpcRequest::Resume, cfg.behavior.ipc_port)? {
-                IpcResponse::Ok { message } => {
-                    println!("{}", message.unwrap_or_else(|| "Resumed".to_string()));
-                    Ok(())
-                }
-                IpcResponse::Error { message } => Err(message),
-                _ => Ok(()),
+        Some(Commands::Resume) => match send_control(&IpcRequest::Resume, effective_ipc_port())? {
+            IpcResponse::Ok { message } => {
+                println!("{}", message.unwrap_or_else(|| "Resumed".to_string()));
+                Ok(())
             }
-        }
+            IpcResponse::Error { message } => Err(message),
+            _ => Ok(()),
+        },
         Some(Commands::Config { action }) => match action {
             ConfigAction::Show => {
-                let cfg = Config::load();
+                let mut cfg = Config::load_file_strict()?;
+                cfg.apply_env_overrides();
                 let toml_str = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
                 println!("{}", toml_str);
                 Ok(())
@@ -574,19 +651,19 @@ fn run_cli() -> Result<(), String> {
             }
             ConfigAction::Set { key, value } => handle_config_set(&key, &value),
             ConfigAction::IgnoreAdd { pattern } => {
-                let mut cfg = Config::load_file_or_default();
+                let mut cfg = Config::load_file_strict()?;
                 if !cfg.privacy.ignore_paths.contains(&pattern) {
                     cfg.privacy.ignore_paths.push(pattern.clone());
                     let saved = cfg.save()?;
                     println!("Added '{}' to ignore_paths in {}", pattern, saved.display());
-                    notify_daemon_reload(cfg.behavior.ipc_port);
+                    notify_daemon_reload(effective_ipc_port());
                 } else {
                     println!("Pattern '{}' is already in ignore_paths.", pattern);
                 }
                 Ok(())
             }
             ConfigAction::IgnoreRm { pattern } => {
-                let mut cfg = Config::load_file_or_default();
+                let mut cfg = Config::load_file_strict()?;
                 let before = cfg.privacy.ignore_paths.len();
                 cfg.privacy.ignore_paths.retain(|p| p != &pattern);
                 if cfg.privacy.ignore_paths.len() < before {
@@ -596,7 +673,7 @@ fn run_cli() -> Result<(), String> {
                         pattern,
                         saved.display()
                     );
-                    notify_daemon_reload(cfg.behavior.ipc_port);
+                    notify_daemon_reload(effective_ipc_port());
                 } else {
                     println!("Pattern '{}' not found in ignore_paths.", pattern);
                 }
@@ -605,8 +682,12 @@ fn run_cli() -> Result<(), String> {
             ConfigAction::ButtonAdd { label, url } => {
                 let label_trimmed = label.trim();
                 let url_trimmed = url.trim();
-                if label_trimmed.is_empty() || label_trimmed.chars().count() > 32 {
-                    return Err("Button label must be between 1 and 32 characters".to_string());
+                let utf16_len: usize = label_trimmed.chars().map(char::len_utf16).sum();
+                if label_trimmed.is_empty() || label_trimmed.len() > 32 || utf16_len > 32 {
+                    return Err(
+                        "Button label must be 1..=32 UTF-8 bytes (and <= 32 UTF-16 units for Discord RPC)"
+                            .to_string(),
+                    );
                 }
                 if (!url_trimmed.starts_with("http://") && !url_trimmed.starts_with("https://"))
                     || url_trimmed.len() > 512
@@ -616,7 +697,7 @@ fn run_cli() -> Result<(), String> {
                             .to_string(),
                     );
                 }
-                let mut cfg = Config::load_file_or_default();
+                let mut cfg = Config::load_file_strict()?;
                 if cfg.discord.buttons.len() >= 2 {
                     return Err(
                         "Discord allows at most 2 RPC buttons. Run `antigravity-rpc config button-clear` first."
@@ -629,15 +710,15 @@ fn run_cli() -> Result<(), String> {
                 });
                 let saved = cfg.save()?;
                 println!("Added Discord RPC button in {}", saved.display());
-                notify_daemon_reload(cfg.behavior.ipc_port);
+                notify_daemon_reload(effective_ipc_port());
                 Ok(())
             }
             ConfigAction::ButtonClear => {
-                let mut cfg = Config::load_file_or_default();
+                let mut cfg = Config::load_file_strict()?;
                 cfg.discord.buttons.clear();
                 let saved = cfg.save()?;
                 println!("Cleared Discord RPC buttons in {}", saved.display());
-                notify_daemon_reload(cfg.behavior.ipc_port);
+                notify_daemon_reload(effective_ipc_port());
                 Ok(())
             }
         },
@@ -646,23 +727,16 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         Some(Commands::Test { client_id }) => {
-            let mut cfg = Config::load();
-            if let Some(id) = client_id {
-                let trimmed = id.trim();
-                if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(
-                        "client-id must be a numeric Discord Application ID (e.g. 1234567890123456789)"
-                            .to_string(),
-                    );
-                }
-                cfg.discord.client_id = trimmed.to_string();
-            }
-            let mut daemon = RpcDaemon::new(cfg, true);
+            let cfg = Config::load();
+            let validated_id = match client_id {
+                Some(id) => Some(validate_client_id(&id)?),
+                None => None,
+            };
+            let mut daemon = RpcDaemon::new(cfg, true, validated_id);
             daemon.send_test_presence()
         }
         Some(Commands::Reload) => {
-            let cfg = Config::load();
-            match send_control(&IpcRequest::ReloadConfig, cfg.behavior.ipc_port)? {
+            match send_control(&IpcRequest::ReloadConfig, effective_ipc_port())? {
                 IpcResponse::Ok { message } => {
                     println!("{}", message.unwrap_or_else(|| "Reloaded".to_string()));
                     Ok(())
@@ -676,16 +750,13 @@ fn run_cli() -> Result<(), String> {
             println!("{}", msg);
             Ok(())
         }
-        Some(Commands::Stop) => {
-            let cfg = Config::load();
-            match send_control(&IpcRequest::Shutdown, cfg.behavior.ipc_port)? {
-                IpcResponse::Ok { message } => {
-                    println!("{}", message.unwrap_or_else(|| "Stopped".to_string()));
-                    Ok(())
-                }
-                IpcResponse::Error { message } => Err(message),
-                _ => Ok(()),
+        Some(Commands::Stop) => match send_control(&IpcRequest::Shutdown, effective_ipc_port())? {
+            IpcResponse::Ok { message } => {
+                println!("{}", message.unwrap_or_else(|| "Stopped".to_string()));
+                Ok(())
             }
-        }
+            IpcResponse::Error { message } => Err(message),
+            _ => Ok(()),
+        },
     }
 }

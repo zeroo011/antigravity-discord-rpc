@@ -7,6 +7,25 @@ INSTALL_DIR="${ANTIGRAVITY_RPC_INSTALL_DIR:-$HOME/.local/bin}"
 
 echo "=== Antigravity Discord RPC Installer ==="
 
+# Parse --from-source at any position and forward all other args to `antigravity-rpc install`
+FROM_SOURCE=false
+INSTALL_ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--from-source" ]; then
+        FROM_SOURCE=true
+    else
+        INSTALL_ARGS+=("$arg")
+    fi
+done
+
+TMP_DIR=""
+CARGO_TMP_ROOT=""
+cleanup() {
+    [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+    [ -n "$CARGO_TMP_ROOT" ] && rm -rf "$CARGO_TMP_ROOT"
+}
+trap cleanup EXIT
+
 detect_target() {
     local os arch
     os="$(uname -s)"
@@ -37,29 +56,6 @@ detect_target() {
     echo "${os}-${arch}"
 }
 
-mkdir -p "$INSTALL_DIR"
-TARGET="$(detect_target)"
-ASSET="${BIN_NAME}-${TARGET}.tar.gz"
-DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
-
-SCRIPT_DIR=""
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fi
-
-installed=false
-
-# 1. If running inside a local source checkout with Cargo, prefer building local code when --from-source is passed
-if [ "${1:-}" = "--from-source" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
-    shift
-    echo "Building from local source ($SCRIPT_DIR)..."
-    (cd "$SCRIPT_DIR" && cargo build --release)
-    # Use `install` instead of `cp` to atomically replace a running binary (avoids ETXTBSY)
-    install -m 755 "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-    installed=true
-fi
-
-# 2. Try downloading prebuilt binary from GitHub Releases (curl or wget)
 download_file() {
     local url="$1"
     local out="$2"
@@ -72,23 +68,44 @@ download_file() {
     fi
 }
 
-if [ "$installed" = false ]; then
+# Atomically install binary via sibling temp file + rename (avoids ETXTBSY and ENOENT race for live hooks)
+install_binary_atomic() {
+    local src="$1"
+    local dst="${INSTALL_DIR}/${BIN_NAME}"
+    local stage="${INSTALL_DIR}/.${BIN_NAME}.stage.$$"
+    cp "$src" "$stage"
+    chmod 755 "$stage"
+    mv -f "$stage" "$dst"
+}
+
+mkdir -p "$INSTALL_DIR"
+TARGET="$(detect_target)"
+ASSET="${BIN_NAME}-${TARGET}.tar.gz"
+DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+installed=false
+
+# 1. Try downloading prebuilt binary from GitHub Releases unless --from-source was requested
+if [ "$FROM_SOURCE" = false ]; then
     TMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TMP_DIR"' EXIT
     echo "Downloading ${ASSET} from GitHub Releases..."
-    if download_file "$DOWNLOAD_URL" "${TMP_DIR}/${ASSET}"; then
-        tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
-        if [ -f "${TMP_DIR}/${BIN_NAME}" ]; then
-            install -m 755 "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-            installed=true
-            echo "Installed prebuilt binary to ${INSTALL_DIR}/${BIN_NAME}"
-        fi
+    if download_file "$DOWNLOAD_URL" "${TMP_DIR}/${ASSET}" \
+        && tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR" 2>/dev/null \
+        && [ -f "${TMP_DIR}/${BIN_NAME}" ]; then
+        install_binary_atomic "${TMP_DIR}/${BIN_NAME}"
+        installed=true
+        echo "Installed prebuilt binary to ${INSTALL_DIR}/${BIN_NAME}"
     else
-        echo "Prebuilt release asset not available yet for ${TARGET}; falling back to local source build..."
+        echo "Prebuilt release asset not available for ${TARGET}; falling back to Cargo build..."
     fi
 fi
 
-# 3. Fallback: build from source with Cargo
+# 2. Source build (explicit --from-source or fallback when release unavailable)
 if [ "$installed" = false ]; then
     if ! command -v cargo >/dev/null 2>&1; then
         echo "Error: Could not download prebuilt binary and 'cargo' is not installed." >&2
@@ -97,16 +114,16 @@ if [ "$installed" = false ]; then
         exit 1
     fi
 
-    if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
-        echo "Building from local checkout with Cargo..."
-        (cd "$SCRIPT_DIR" && cargo build --release)
-        install -m 755 "$SCRIPT_DIR/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+    if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ] \
+        && grep -q 'name = "antigravity-rpc"' "$SCRIPT_DIR/Cargo.toml" 2>/dev/null; then
+        echo "Building from local checkout ($SCRIPT_DIR) with Cargo..."
+        (cd "$SCRIPT_DIR" && cargo build --release --locked)
+        install_binary_atomic "$SCRIPT_DIR/target/release/${BIN_NAME}"
     else
         echo "Installing from GitHub repository via cargo..."
         CARGO_TMP_ROOT="$(mktemp -d)"
         cargo install --git "https://github.com/${REPO}.git" --locked --force --root "$CARGO_TMP_ROOT"
-        install -m 755 "${CARGO_TMP_ROOT}/bin/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-        rm -rf "$CARGO_TMP_ROOT"
+        install_binary_atomic "${CARGO_TMP_ROOT}/bin/${BIN_NAME}"
     fi
     installed=true
 fi
@@ -127,4 +144,8 @@ esac
 
 echo ""
 echo "Running '${BIN_NAME} install'..."
-"${INSTALL_DIR}/${BIN_NAME}" install "$@"
+if [ "${#INSTALL_ARGS[@]}" -gt 0 ]; then
+    "${INSTALL_DIR}/${BIN_NAME}" install "${INSTALL_ARGS[@]}"
+else
+    "${INSTALL_DIR}/${BIN_NAME}" install
+fi

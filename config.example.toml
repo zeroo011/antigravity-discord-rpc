@@ -18,19 +18,19 @@ research = "thinking"
 browser = "coding"
 idle = "idle"
 
-# Optional RPC buttons (at most 2):
+# Optional RPC buttons (at most 2; label <= 32 UTF-8 bytes, url <= 512 bytes):
 # [[discord.buttons]]
 # label = "Antigravity RPC"
 # url = "https://github.com/zeroo011/antigravity-discord-rpc"
 
 [privacy]
 # Levels:
-#   "strict"   - neutral status only, hides all activity/topics/files
+#   "strict"   - neutral status only, hides all activity/topics/files (overrides all show_* flags)
 #   "balanced" - shows activity category (Editing, Terminal, etc.), hides filenames/topics/commands (default)
 #   "detailed" - shows sanitized filenames & commands (still redacts secrets & ignore_paths)
 level = "balanced"
 
-# Optional granular overrides (omit to inherit from `level`):
+# Optional granular overrides (omit to inherit from `level`; ignored in `strict` mode):
 # show_filename = false
 # show_command_summary = false
 # show_tool_name = false
@@ -51,20 +51,32 @@ ignore_paths = [
 ]
 
 # Optional custom strings for "strict" mode:
-# stealth_state = "Работает в Antigravity"
-# stealth_details = "Приватная сессия"
+# stealth_state = "Working in Antigravity"
+# stealth_details = "Private session"
 
 [behavior]
 language = "ru"              # "ru" or "en"
-idle_timeout_secs = 120      # Switch to Idle after N seconds without events
+idle_timeout_secs = 120      # Switch to Idle after N seconds without events (>= 1)
 debounce_ms = 2000           # Minimum interval between Discord updates
 timer_mode = "session"       # "session" | "task" | "off"
 clear_on_antigravity_exit = true
-ipc_port = 39184
+ipc_port = 39184             # Local TCP port used on Windows (authenticated via per-user token)
 
-# Optional custom text overrides:
+# Optional custom status text overrides (all 16 fields supported; can also be set via `config set texts.<key> <value>`):
 # [texts]
-# thinking_state = "Вайбкодит"
-# thinking_details = "Работает с AI-агентом"
-# idle_state = "В режиме ожидания"
-# idle_details = "Готов к новым задачам"
+# thinking_state = "Vibecoding"
+# thinking_details = "Working with AI agent"
+# editing_state = "Editing code"
+# editing_details = "Writing code"
+# reading_state = "Exploring codebase"
+# reading_details = "Reading source files"
+# terminal_state = "Running command"
+# terminal_details = "Executing in terminal"
+# research_state = "Researching"
+# research_details = "Searching docs & web"
+# browser_state = "Testing in browser"
+# browser_details = "Inspecting web app"
+# subagent_state = "Orchestrating agents"
+# subagent_details = "Multi-agent task"
+# idle_state = "Idle"
+# idle_details = "Ready for the next task"

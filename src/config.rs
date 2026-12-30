@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default fallback Discord Application Client ID.
 /// Users can replace this anytime with their own Discord Developer Portal App ID
@@ -10,6 +13,8 @@ pub const DEFAULT_CLIENT_ID: &str = "383226320970055681";
 pub const DEFAULT_IPC_PORT: u16 = 39184;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -181,7 +186,7 @@ impl DiscordConfig {
 #[serde(default)]
 pub struct PrivacyConfig {
     pub level: PrivacyLevel,
-    /// Optional explicit overrides (None = inherit from `level`).
+    /// Optional explicit overrides (None = inherit from `level`). Ignored in `Strict` mode.
     pub show_filename: Option<bool>,
     pub show_command_summary: Option<bool>,
     pub show_tool_name: Option<bool>,
@@ -274,43 +279,103 @@ pub struct Config {
     pub texts: CustomTexts,
 }
 
-/// Writes bytes atomically using a temporary sibling file + rename so concurrent readers
-/// (such as fast hook processes) never observe a half-written or truncated file.
-pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+/// Writes bytes atomically using a unique exclusively-created sibling temp file (`O_EXCL`) + rename.
+/// On Unix, if `owner_only` is true, creates the file with mode `0600`.
+pub fn atomic_write(path: &Path, content: &str, owner_only: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
+        }
     }
+
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, std::process::id()));
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("Failed to write temp file {:?}: {}", tmp_path, e))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut tmp_path = PathBuf::new();
+    let mut created_file = None;
+    for attempt in 0..8 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        tmp_path = path.with_file_name(format!(
+            ".{}.tmp.{}.{}.{}.{}",
+            file_name, pid, nanos, seq, attempt
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if owner_only { 0o600 } else { 0o644 });
+        }
+        #[cfg(not(unix))]
+        let _ = owner_only;
+
+        match opts.open(&tmp_path) {
+            Ok(f) => {
+                created_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create temp file {:?}: {}", tmp_path, e)),
+        }
+    }
+
+    let mut file =
+        created_file.ok_or_else(|| format!("Failed to allocate temp file near {:?}", path))?;
+
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.flush())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write temp file {:?}: {}", tmp_path, e));
+    }
+    drop(file);
 
     match fs::rename(&tmp_path, path) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
-            // On Windows, rename over an existing file can fail if a reader holds a handle briefly.
-            let fallback = fs::write(path, content);
-            let _ = fs::remove_file(&tmp_path);
-            fallback.map_err(|e| {
-                format!(
-                    "Failed to write {:?} (rename err: {}, fallback err: {})",
-                    path, rename_err, e
-                )
-            })
+            #[cfg(windows)]
+            {
+                // On Windows, rename over an existing file can transiently fail if a reader holds a handle.
+                let fallback = fs::write(path, content);
+                let _ = fs::remove_file(&tmp_path);
+                fallback.map_err(|e| {
+                    format!(
+                        "Failed to write {:?} (rename err: {}, fallback err: {})",
+                        path, rename_err, e
+                    )
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&tmp_path);
+                Err(format!(
+                    "Failed to atomically replace {:?}: {}",
+                    path, rename_err
+                ))
+            }
         }
     }
 }
 
 /// Parses human durations like "30m", "1h", "1h30m", "90s", or plain seconds.
-/// Rejects zero and caps at 365 days (31_536_000s) to prevent overflow/panics.
+/// Rejects zero, leading `+`, duplicate units (`1m2m`), missing trailing units (`1h30`),
+/// and caps at 365 days (`31_536_000`s).
 pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
     const MAX_PAUSE_SECS: u64 = 365 * 86_400;
     let s = input.trim().to_lowercase();
     if s.is_empty() {
         return Err("Duration cannot be empty".to_string());
     }
-    if let Ok(plain_secs) = s.parse::<u64>() {
+
+    // Pure digits = plain seconds
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        let plain_secs = s.parse::<u64>().unwrap_or(u64::MAX);
         if plain_secs == 0 {
             return Err("Duration must be greater than 0".to_string());
         }
@@ -325,19 +390,52 @@ pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
 
     let mut total: u64 = 0;
     let mut num = String::new();
+    let mut seen_d = false;
+    let mut seen_h = false;
+    let mut seen_m = false;
+    let mut seen_s = false;
+
     for ch in s.chars() {
         if ch.is_ascii_digit() {
             num.push(ch);
         } else {
-            let val: u64 = num
-                .parse()
-                .map_err(|_| format!("Invalid duration '{}'. Examples: 30m, 1h, 90s", input))?;
+            if num.is_empty() {
+                return Err(format!(
+                    "Invalid duration '{}'. Examples: 30m, 1h, 1h30m, 90s",
+                    input
+                ));
+            }
+            let val: u64 = num.parse().unwrap_or(u64::MAX);
             num.clear();
             let mult: u64 = match ch {
-                's' => 1,
-                'm' => 60,
-                'h' => 3600,
-                'd' => 86400,
+                'd' => {
+                    if seen_d {
+                        return Err(format!("Duplicate unit 'd' in '{}'", input));
+                    }
+                    seen_d = true;
+                    86_400
+                }
+                'h' => {
+                    if seen_h {
+                        return Err(format!("Duplicate unit 'h' in '{}'", input));
+                    }
+                    seen_h = true;
+                    3_600
+                }
+                'm' => {
+                    if seen_m {
+                        return Err(format!("Duplicate unit 'm' in '{}'", input));
+                    }
+                    seen_m = true;
+                    60
+                }
+                's' => {
+                    if seen_s {
+                        return Err(format!("Duplicate unit 's' in '{}'", input));
+                    }
+                    seen_s = true;
+                    1
+                }
                 _ => {
                     return Err(format!(
                         "Unknown duration unit '{}' in '{}'. Use s, m, h, or d",
@@ -348,11 +446,12 @@ pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
             total = total.saturating_add(val.saturating_mul(mult));
         }
     }
+
     if !num.is_empty() {
-        let val: u64 = num
-            .parse()
-            .map_err(|_| format!("Invalid duration '{}'", input))?;
-        total = total.saturating_add(val);
+        return Err(format!(
+            "Missing time unit after '{}' in '{}'. Examples: 1h30m, 90s",
+            num, input
+        ));
     }
     if total == 0 {
         return Err("Duration must be greater than 0".to_string());
@@ -368,22 +467,63 @@ pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
 
 impl Config {
     /// Loads effective runtime configuration (config.toml + environment variable overrides).
+    /// Falls back to defaults if missing or unparseable.
     pub fn load() -> Self {
-        let mut cfg = Self::load_file_or_default();
+        let mut cfg = Self::load_file_strict().unwrap_or_default();
         cfg.apply_env_overrides();
         cfg
     }
 
-    /// Loads config.toml directly without applying temporary environment variable overrides.
-    /// Use this for read-modify-write config edits so env vars aren't persisted to disk.
-    pub fn load_file_or_default() -> Self {
+    /// Loads runtime config for privacy-sensitive hooks: if an existing `config.toml` cannot be
+    /// parsed, fails CLOSED to `PrivacyLevel::Strict` instead of leaking under relaxed defaults.
+    pub fn load_for_hook() -> Self {
         let path = config_path();
-        Self::load_from_path(&path).unwrap_or_default()
+        if !path.exists() {
+            let mut cfg = Self::default();
+            cfg.apply_env_overrides();
+            return cfg;
+        }
+        match Self::load_from_path(&path) {
+            Ok(mut cfg) => {
+                cfg.apply_env_overrides();
+                cfg
+            }
+            Err(_) => {
+                let mut cfg = Self::default();
+                cfg.apply_env_overrides();
+                cfg.privacy.level = PrivacyLevel::Strict;
+                cfg
+            }
+        }
+    }
+
+    /// Loads `config.toml` strictly without applying temporary environment variable overrides.
+    /// Returns `Ok(Config::default())` ONLY when the file does not exist; returns `Err` on
+    /// syntax/IO errors so mutating CLI/IPC commands never silently wipe a user's broken config.
+    pub fn load_file_strict() -> Result<Self, String> {
+        let path = config_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::load_from_path(&path).map_err(|e| {
+            format!(
+                "Failed to parse existing config {:?}: {}. Fix the syntax error (or run `antigravity-rpc config init --force` to reset).",
+                path, e
+            )
+        })
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        toml::from_str(&raw).map_err(|e| e.to_string())
+        let mut cfg: Self = toml::from_str(&raw).map_err(|e| e.to_string())?;
+        // Sanitize invalid zero values if manually edited
+        if cfg.behavior.idle_timeout_secs == 0 {
+            cfg.behavior.idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
+        }
+        if cfg.behavior.ipc_port == 0 {
+            cfg.behavior.ipc_port = DEFAULT_IPC_PORT;
+        }
+        Ok(cfg)
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
@@ -400,13 +540,13 @@ impl Config {
                       # Privacy levels: strict | balanced | detailed\n\
                       # Timer modes:    session | task | off\n\
                       # Languages:      ru | en\n\n";
-        atomic_write(path, &format!("{}{}", header, body))
+        atomic_write(path, &format!("{}{}", header, body), true)
     }
 
     pub fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("DISCORD_CLIENT_ID") {
             let trimmed = val.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
                 self.discord.client_id = trimmed.to_string();
             }
         }
@@ -417,12 +557,16 @@ impl Config {
         }
         if let Ok(val) = env::var("RPC_IDLE_TIMEOUT") {
             if let Ok(secs) = val.trim().parse::<u64>() {
-                self.behavior.idle_timeout_secs = secs;
+                if secs > 0 {
+                    self.behavior.idle_timeout_secs = secs;
+                }
             }
         }
         if let Ok(val) = env::var("RPC_IPC_PORT") {
             if let Ok(port) = val.trim().parse::<u16>() {
-                self.behavior.ipc_port = port;
+                if port > 0 {
+                    self.behavior.ipc_port = port;
+                }
             }
         }
         if let Ok(val) = env::var("RPC_LANG") {
@@ -456,19 +600,13 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-pub fn config_path() -> PathBuf {
-    if let Ok(custom) = env::var("ANTIGRAVITY_RPC_CONFIG") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom.trim());
-        }
-    }
-
+pub fn config_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(appdata) = env::var("APPDATA") {
-            return PathBuf::from(appdata)
-                .join("antigravity-rpc")
-                .join("config.toml");
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("antigravity-rpc");
+            }
         }
     }
 
@@ -476,17 +614,26 @@ pub fn config_path() -> PathBuf {
     {
         if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
             if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg)
-                    .join("antigravity-rpc")
-                    .join("config.toml");
+                return PathBuf::from(xdg).join("antigravity-rpc");
             }
         }
     }
 
-    home_dir()
-        .join(".config")
-        .join("antigravity-rpc")
-        .join("config.toml")
+    home_dir().join(".config").join("antigravity-rpc")
+}
+
+pub fn config_path() -> PathBuf {
+    if let Ok(custom) = env::var("ANTIGRAVITY_RPC_CONFIG") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom.trim());
+        }
+    }
+    config_dir().join("config.toml")
+}
+
+/// Per-user local IPC auth token path (used to authenticate localhost TCP IPC on Windows).
+pub fn ipc_token_path() -> PathBuf {
+    config_dir().join(".ipc_token")
 }
 
 #[cfg(unix)]
@@ -498,6 +645,36 @@ pub fn current_uid() -> Option<u32> {
     Some(unsafe { getuid() })
 }
 
+/// Ensures a private `0700` directory owned by the current user exists, refusing symlinks
+/// or directories owned by another user.
+#[cfg(unix)]
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create dir {:?}: {}", dir, e))?;
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("Failed to stat dir {:?}: {}", dir, e))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "Expected directory at {:?}, found non-directory",
+            dir
+        ));
+    }
+    if let Some(uid) = current_uid() {
+        if meta.uid() != uid {
+            return Err(format!(
+                "Refusing to use directory {:?} owned by uid {} (expected {})",
+                dir,
+                meta.uid(),
+                uid
+            ));
+        }
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+/// Returns a private, per-user Unix socket path inside a user-owned `0700` directory
+/// (never directly in world-writable `/tmp`).
 #[cfg(unix)]
 pub fn unix_socket_path() -> PathBuf {
     if let Ok(custom) = env::var("ANTIGRAVITY_RPC_SOCKET") {
@@ -506,30 +683,34 @@ pub fn unix_socket_path() -> PathBuf {
         }
     }
 
-    // On macOS, $TMPDIR differs between LaunchAgents, GUI apps, and terminal shells,
-    // so use a deterministic per-user socket path in /tmp (mode 0600).
+    // On macOS, ~/Library/Caches/antigravity-rpc is consistent across LaunchAgents, GUI apps,
+    // and interactive shells, and avoids world-writable /tmp hijacking.
     #[cfg(target_os = "macos")]
     {
-        if let Some(uid) = current_uid() {
-            return PathBuf::from(format!("/tmp/antigravity_discord_rpc_{}.sock", uid));
-        }
-        PathBuf::from("/tmp/antigravity_discord_rpc.sock")
+        home_dir()
+            .join("Library")
+            .join("Caches")
+            .join("antigravity-rpc")
+            .join("rpc.sock")
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         if let Ok(runtime) = env::var("XDG_RUNTIME_DIR") {
-            let p = PathBuf::from(&runtime);
-            if p.exists() {
-                return p.join("antigravity_discord_rpc.sock");
+            let trimmed = runtime.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return p.join("antigravity-rpc").join("rpc.sock");
+                }
             }
         }
         if let Some(uid) = current_uid() {
             let run_user = PathBuf::from(format!("/run/user/{}", uid));
-            if run_user.exists() {
-                return run_user.join("antigravity_discord_rpc.sock");
+            if run_user.is_dir() {
+                return run_user.join("antigravity-rpc").join("rpc.sock");
             }
         }
-        env::temp_dir().join("antigravity_discord_rpc.sock")
+        config_dir().join("run").join("rpc.sock")
     }
 }

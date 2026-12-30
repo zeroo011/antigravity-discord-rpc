@@ -31,14 +31,22 @@ fn is_self_process_name(text: &str) -> bool {
 }
 
 /// Pure predicate so process matching rules can be unit-tested across all platforms.
+/// Note: `is_self_process_name` is checked ONLY against executable identity (`comm`, `exe_path`,
+/// and `argv[0]`), NOT arbitrary workspace/file arguments in `cmdline`, so opening the
+/// `antigravity-discord-rpc` repository inside Antigravity does not hide Antigravity itself!
 pub fn matches_antigravity_process(comm: &str, exe_path: &str, cmdline: &str) -> bool {
-    if is_self_process_name(comm) || is_self_process_name(exe_path) || is_self_process_name(cmdline)
-    {
+    let argv0 = cmdline.split_whitespace().next().unwrap_or("");
+    if is_self_process_name(comm) || is_self_process_name(exe_path) || is_self_process_name(argv0) {
         return false;
     }
 
     let comm_l = comm.trim().to_lowercase();
-    let exe_l = exe_path.trim().replace('\\', "/").to_lowercase();
+    let exe_l_raw = exe_path.trim().replace('\\', "/").to_lowercase();
+    // Linux appends " (deleted)" to /proc/<pid>/exe after in-place package upgrades
+    let exe_l = exe_l_raw
+        .strip_suffix(" (deleted)")
+        .unwrap_or(&exe_l_raw)
+        .trim();
     let cmd_l = cmdline.trim().replace('\\', "/").to_lowercase();
 
     // Direct Antigravity app / IDE / CLI executable names
@@ -47,6 +55,7 @@ pub fn matches_antigravity_process(comm: &str, exe_path: &str, cmdline: &str) ->
         || comm_l == "antigravity-ide"
         || comm_l == "antigravity.exe"
         || comm_l == "antigravity-app.exe"
+        || comm_l == "google antigravity.exe"
         || comm_l == "agy"
         || comm_l == "agy.exe"
         || comm_l.starts_with("antigravity")
@@ -54,7 +63,7 @@ pub fn matches_antigravity_process(comm: &str, exe_path: &str, cmdline: &str) ->
         return true;
     }
 
-    let exe_name = Path::new(&exe_l)
+    let exe_name = Path::new(exe_l)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
@@ -63,6 +72,7 @@ pub fn matches_antigravity_process(comm: &str, exe_path: &str, cmdline: &str) ->
         || exe_name == "antigravity-ide"
         || exe_name == "antigravity.exe"
         || exe_name == "antigravity-app.exe"
+        || exe_name == "google antigravity.exe"
         || exe_name == "agy"
         || exe_name == "agy.exe"
         || exe_name.starts_with("antigravity")
@@ -70,11 +80,16 @@ pub fn matches_antigravity_process(comm: &str, exe_path: &str, cmdline: &str) ->
         return true;
     }
 
-    // Known installation paths (Linux /opt/Antigravity, AppImage, macOS Antigravity.app / Google Antigravity.app)
+    // Known installation paths (Linux /opt, /usr/share, /usr/lib, Flatpak, Snap, AppImage; macOS .app)
     if exe_l.contains("/antigravity/")
         || exe_l.contains("antigravity.app/")
         || exe_l.contains(".mount_antigr")
+        || exe_l.contains("antigravity helper")
         || cmd_l.contains("/opt/antigravity/")
+        || cmd_l.contains("/usr/share/antigravity/")
+        || cmd_l.contains("/usr/lib/antigravity/")
+        || cmd_l.contains("/app/extra/antigravity/")
+        || cmd_l.contains("/snap/antigravity/")
         || cmd_l.contains("antigravity.app/contents/")
         || cmd_l.contains("antigravity helper")
     {
@@ -118,11 +133,12 @@ fn is_antigravity_running_linux() -> bool {
             return true;
         }
 
-        // Only inspect cmdline if comm looks potentially relevant (electron/node/language_server/agy)
+        // Only inspect cmdline if comm looks potentially relevant (electron*, node, language_server, agy)
         let comm_l = comm.trim().to_lowercase();
         if comm_l.contains("antigrav")
             || comm_l.contains("language_server")
-            || comm_l == "electron"
+            || comm_l.starts_with("electron")
+            || comm_l == "node"
             || comm_l == "agy"
         {
             let cmdline_raw = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
@@ -136,26 +152,28 @@ fn is_antigravity_running_linux() -> bool {
     false
 }
 
-/// Parses a single line from `ps -Ao pid=,args=` on macOS safely (even when paths contain spaces
-/// like `/Applications/Google Antigravity.app/Contents/MacOS/Antigravity`).
-pub fn parse_macos_ps_line(line: &str) -> Option<(&str, &str)> {
+/// Parses a single line from `ps -Ao pid=,comm=` on macOS.
+/// On macOS BSD `ps`, `comm` prints ONLY the executable path (preserving spaces like
+/// `/Applications/Google Antigravity.app/Contents/MacOS/Antigravity`) with NO arguments,
+/// preventing false positives from editors opening files under an `antigravity` directory.
+pub fn parse_macos_ps_comm_line(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
     let (pid, rest) = trimmed.split_once(char::is_whitespace)?;
-    let args = rest.trim_start();
-    if pid.is_empty() || args.is_empty() {
+    let exe_path = rest.trim();
+    if pid.is_empty() || exe_path.is_empty() {
         return None;
     }
-    Some((pid, args))
+    Some((pid, exe_path))
 }
 
 #[cfg(target_os = "macos")]
 fn is_antigravity_running_macos() -> bool {
     let my_pid = std::process::id().to_string();
     let output = std::process::Command::new("ps")
-        .args(["-Ao", "pid=,args="])
+        .args(["-Ao", "pid=,comm="])
         .output();
 
     let Ok(out) = output else {
@@ -163,19 +181,17 @@ fn is_antigravity_running_macos() -> bool {
     };
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
-        let Some((pid, args)) = parse_macos_ps_line(line) else {
+        let Some((pid, exe_path)) = parse_macos_ps_comm_line(line) else {
             continue;
         };
         if pid == my_pid {
             continue;
         }
-        // Extract first token or `.app/Contents/MacOS/...` prefix for exe matching
-        let exe_candidate = args.split(" --").next().unwrap_or(args).trim();
-        let comm_candidate = Path::new(exe_candidate)
+        let comm = Path::new(exe_path)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        if matches_antigravity_process(comm_candidate, exe_candidate, args) {
+        if matches_antigravity_process(comm, exe_path, "") {
             return true;
         }
     }
