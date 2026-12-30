@@ -426,7 +426,7 @@ pub fn unix_socket_path() -> PathBuf {
         if let Some(uid) = current_uid() {
             return PathBuf::from(format!("/tmp/antigravity_discord_rpc_{}.sock", uid));
         }
-        return PathBuf::from("/tmp/antigravity_discord_rpc.sock");
+        PathBuf::from("/tmp/antigravity_discord_rpc.sock")
     }
 
     #[cfg(not(target_os = "macos"))]
